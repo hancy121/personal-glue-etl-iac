@@ -6,7 +6,7 @@
 
 options(warn = 1, stringsAsFactors = FALSE)
 
-WEEKLY_REPORT_VERSION <- "WEEKLY_BUSINESS_REPORT_V7"
+WEEKLY_REPORT_VERSION <- "WEEKLY_BUSINESS_REPORT_V8"
 
 required_packages <- c("data.table", "openxlsx")
 missing_packages <- required_packages[
@@ -163,7 +163,7 @@ if (length(missing_result_objects) > 0L) {
     paste0(
       "Weekly validation result is missing object(s): ",
       paste(missing_result_objects, collapse = ", "),
-      ". Run WEEKLY_VALIDATION_V6 first."
+      ". Run the matching weekly validation script first."
     ),
     call. = FALSE
   )
@@ -201,6 +201,25 @@ missing_required_brands <- missing_required_brands[!is.na(missing_required_brand
 unmapped_stores <- as.character(result$unmapped_stores)
 unmapped_stores <- unmapped_stores[!is.na(unmapped_stores) & nzchar(unmapped_stores)]
 isolated_store_exception_count <- safe_integer(result$isolated_store_exception_count)
+
+attention_store_ids <- character()
+if ("ssc_store_number" %in% names(missing_store_detail) && nrow(missing_store_detail) > 0L) {
+  attention_store_ids <- sort(unique(as.character(missing_store_detail$ssc_store_number)))
+  attention_store_ids <- attention_store_ids[
+    !is.na(attention_store_ids) & nzchar(trimws(attention_store_ids))
+  ]
+}
+attention_items <- unique(c(
+  attention_store_ids,
+  unmapped_stores
+))
+stores_requiring_attention <- if (length(attention_items) > 0L) {
+  paste(attention_items, collapse = ", ")
+} else if (isolated_store_exception_count > 0L) {
+  paste0(isolated_store_exception_count, " store(s) with recurring missing data")
+} else {
+  "None"
+}
 
 # =============================================================================
 # VALIDATE TABLES
@@ -254,38 +273,48 @@ daily_trend[, `:=`(
 
 period_label <- if (week_end_reached) "Complete Fiscal Week" else "Week-to-Date"
 
+failed_checks <- unique(checks[Status == "FAIL", Business_Meaning])
+review_checks <- unique(checks[Status == "REVIEW", Business_Meaning])
+
+format_check_list <- function(check_names) {
+  if (length(check_names) == 0L) return("")
+  paste(check_names, collapse = "; ")
+}
+
 if (overall_status == "FAIL") {
   report_status <- "DO NOT USE"
   decision_explanation <- paste0(
-    "FY", REPORT_FY, " Week ", REPORT_WEEK, " traffic through ",
-    format_date_text(WEEK_THROUGH),
-    " contains a blocking source or final-output failure."
+    "FAIL: Weekly traffic must not be used because blocking validation checks failed: ",
+    format_check_list(failed_checks),
+    ". Resolve these issues and rerun the weekly validation."
   )
-  required_action <- publish_recommendation
+  required_action <- paste0(
+    "Do not use FY", REPORT_FY, " Week ", REPORT_WEEK,
+    " traffic through ", format_date_text(WEEK_THROUGH),
+    " until the failed checks are resolved and validation passes."
+  )
 } else if (overall_status == "REVIEW") {
   report_status <- "READY WITH EXCEPTIONS"
   decision_explanation <- paste0(
-    "FY", REPORT_FY, " Week ", REPORT_WEEK, " ", period_label,
-    " traffic through ", format_date_text(WEEK_THROUGH),
-    " is technically usable. Raw and final store-day coverage were both ",
-    format_percent_text(raw_store_day_coverage_percent),
-    ". The unmapped store requires follow-up."
+    "REVIEW: Weekly traffic is available, but follow-up is required for: ",
+    format_check_list(review_checks),
+    ". These checks are non-blocking under the current validation rules."
   )
   required_action <- paste0(
-    "Use weekly Stage 3 traffic through ", format_date_text(WEEK_THROUGH),
-    ". Resolve the enterprise store-master mapping for ",
-    ifelse(length(unmapped_stores) == 0L, "the listed exception", paste(unmapped_stores, collapse = ", ")),
-    "."
+    "Review the listed exceptions before using FY", REPORT_FY,
+    " Week ", REPORT_WEEK, " traffic for business decisions."
   )
 } else {
   report_status <- "READY TO USE"
   decision_explanation <- paste0(
-    "FY", REPORT_FY, " Week ", REPORT_WEEK, " ", period_label,
-    " traffic through ", format_date_text(WEEK_THROUGH),
-    " passed the weekly source and final-output controls."
+    "PASS: All weekly validation checks passed. Expected dates, source coverage, ",
+    "final output completeness, traffic integrity, and model-usage checks met ",
+    "their configured acceptance criteria."
   )
   required_action <- paste0(
-    "Use weekly Stage 3 traffic through ", format_date_text(WEEK_THROUGH), "."
+    "Weekly Stage 3 traffic for FY", REPORT_FY, " Week ", REPORT_WEEK,
+    " through ", format_date_text(WEEK_THROUGH),
+    " is ready for business use."
   )
 }
 
@@ -310,21 +339,20 @@ business_conclusion <- paste0(
   format_number_text(actual_weekly_traffic), ", predicted traffic was ",
   format_number_text(predicted_weekly_traffic), ", and final traffic was ",
   format_number_text(total_final_weekly_traffic),
-  ". Source and final store-day coverage were ",
-  format_percent_text(raw_store_day_coverage_percent),
+  ". Final store-day coverage was ",
+  format_percent_text(final_store_day_coverage_percent),
   "."
 )
 
 summary_metrics <- data.table(
   Metric = c(
     "Reporting Period", "Fiscal Period", "Week Start", "Week Through",
-    "Official Week End", "Raw Expected Store-Days", "Raw Received Store-Days",
-    "Raw Store-Day Coverage", "Final Expected Store-Days",
-    "Final Received Store-Days", "Final Store-Day Coverage",
-    "Actual Counter Rows", "Model-Predicted Rows", "Complete-Zero Rows",
-    "Predicted Share", "Actual Weekly Traffic", "Predicted Weekly Traffic",
-    "Other Final Traffic", "Final Weekly Traffic", "Unmapped Stores",
-    "Persistent Store Exceptions"
+    "Official Week End", "Expected Store-Days", "Received Store-Days",
+    "Missing Store-Days", "Store-Day Coverage", "Actual Counter Rows",
+    "Model-Predicted Rows", "Complete-Zero Rows", "Predicted Share",
+    "Actual Weekly Traffic", "Predicted Weekly Traffic",
+    "Other Final Traffic", "Final Weekly Traffic",
+    "Unmapped Stores", "Stores Requiring Attention"
   ),
   Result = c(
     period_label,
@@ -332,11 +360,9 @@ summary_metrics <- data.table(
     format_date_text(WEEK_START),
     format_date_text(WEEK_THROUGH),
     format_date_text(WEEK_END),
-    format_number_text(raw_expected_store_days),
-    format_number_text(raw_received_store_days),
-    format_percent_text(raw_store_day_coverage_percent),
     format_number_text(final_expected_store_days),
     format_number_text(final_received_store_days),
+    format_number_text(final_missing_store_days_count),
     format_percent_text(final_store_day_coverage_percent),
     format_number_text(actual_row_count),
     format_number_text(predicted_row_count),
@@ -347,7 +373,7 @@ summary_metrics <- data.table(
     format_number_text(other_final_traffic),
     format_number_text(total_final_weekly_traffic),
     ifelse(length(unmapped_stores) == 0L, "None", paste(unmapped_stores, collapse = ", ")),
-    format_number_text(isolated_store_exception_count)
+    stores_requiring_attention
   )
 )
 
@@ -393,6 +419,7 @@ technical_control_report <- checks[, .(
   Result,
   Business_Meaning
 )]
+technical_control_report[Control == "Persistent store exceptions", Control := "Stores Requiring Attention"]
 
 # =============================================================================
 # DEFINITIONS
@@ -400,23 +427,23 @@ technical_control_report <- checks[, .(
 
 summary_definitions <- data.table(
   Field = c(
-    "Week-to-Date", "Raw Store-Day Coverage", "Final Store-Day Coverage",
-    "Actual Counter Rows", "Model-Predicted Rows", "Complete-Zero Rows",
-    "Actual Traffic", "Predicted Traffic", "Other Final Traffic",
-    "Final Traffic", "Unmapped Store"
+    "Week-to-Date", "Store-Day Coverage", "Actual Counter Rows",
+    "Model-Predicted Rows", "Complete-Zero Rows", "Actual Traffic",
+    "Predicted Traffic", "Other Final Traffic", "Final Traffic",
+    "Unmapped Stores", "Stores Requiring Attention"
   ),
   Business_Meaning = c(
     "The fiscal week has not officially ended; values include completed dates only through the report-through date.",
-    "Received physical-counter store-days divided by expected physical-counter store-days.",
     "Expected store-days present in final Stage 3 output divided by expected store-days.",
     "Rows using directly observed physical-counter traffic.",
     "Rows populated by the approved missing-days model.",
     "Rows classified as legitimate zero-traffic days.",
     "Traffic directly observed from valid counter rows.",
     "Traffic generated by the approved missing-days model.",
-    "Final traffic not classified as actual or predicted. This includes retained traffic associated with other row classifications and requires review when nonzero.",
+    "Final traffic not classified as actual or predicted. A nonzero value should be understood as a separate traffic classification.",
     "Official Stage 3 traffic after all row classifications are applied.",
-    "Store with traffic data but missing banner or other enterprise business classification."
+    "Business populations with traffic data but incomplete enterprise classification.",
+    "Store identifiers or business populations flagged in the weekly missing-store or mapping details."
   )
 )
 
@@ -445,7 +472,7 @@ brand_definitions <- data.table(
 control_definitions <- data.table(
   Field = c(
     "Expected Fiscal Dates", "Raw Counter Coverage", "Final Output Coverage",
-    "Source Failure", "Persistent Store Exception", "Required Business Population",
+    "Source Failure", "Stores Requiring Attention", "Required Business Population",
     "Unmapped Store", "Pipeline Output Integrity", "Predicted Traffic Share",
     "Extreme Traffic Value"
   ),
@@ -454,7 +481,7 @@ control_definitions <- data.table(
     "Checks physical-counter completeness before modeling.",
     "Checks expected store-days are present after Stage 3 processing.",
     "A date or business population failed source coverage thresholds.",
-    "An isolated store repeatedly did not report while peers reported.",
+    "Identifies store or business-population records that need follow-up for missing data or mapping.",
     "Confirms KAY, ZALES, JARED, and Banter by Piercing Pagoda are represented.",
     "Traffic exists, but enterprise store attributes are incomplete.",
     "Checks duplicates, missing traffic, negative traffic, unknown statuses, and unresolved predictions.",
@@ -658,7 +685,9 @@ write_title(
 
 write_section(summary_sheet, "Weekly Decision", 4L, 6L)
 writeData(wb, summary_sheet, report_status, startRow = 5L, startCol = 1L)
-mergeCells(wb, summary_sheet, cols = 1:6, rows = 5:6)
+mergeCells(wb, summary_sheet, cols = 1:6, rows = 5L)
+writeData(wb, summary_sheet, decision_explanation, startRow = 6L, startCol = 1L)
+mergeCells(wb, summary_sheet, cols = 1:6, rows = 6:7)
 decision_style <- if (report_status == "READY TO USE") {
   status_ready_style
 } else if (report_status == "READY WITH EXCEPTIONS") {
@@ -666,7 +695,8 @@ decision_style <- if (report_status == "READY TO USE") {
 } else {
   status_fail_style
 }
-addStyle(wb, summary_sheet, decision_style, rows = 5:6, cols = 1:6, gridExpand = TRUE)
+addStyle(wb, summary_sheet, decision_style, rows = 5L, cols = 1:6, gridExpand = TRUE)
+addStyle(wb, summary_sheet, body_style, rows = 6:7, cols = 1:6, gridExpand = TRUE)
 
 write_section(summary_sheet, "Business Conclusion", 8L, 6L)
 writeData(wb, summary_sheet, business_conclusion, startRow = 9L, startCol = 1L)
@@ -716,7 +746,7 @@ write_title(
   "Weekly Traffic by Brand",
   paste0(
     report_subtitle,
-    ". Actual, predicted, other final, and official final traffic are shown by business population."
+    ". Weekly actual, model-predicted, and final traffic are shown by business population."
   ),
   ncol(weekly_brand_report)
 )
