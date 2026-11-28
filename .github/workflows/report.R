@@ -362,7 +362,17 @@ monthly_summary[, Brand_Order := NULL]
 feature_drift_report <- as.data.table(feature_result$feature_drift)
 model_accuracy_report <- as.data.table(accuracy_result$model_accuracy)
 
-# Keep business-facing feature-drift columns in a stable order.
+# The workbook displays only the six approved feature-drift inputs.
+approved_feature_order <- c(
+  "Sales",
+  "Transaction Count",
+  "Transaction Ratio",
+  "Traffic 7 Days Earlier",
+  "Average Traffic per Date",
+  "Average Traffic by Day of Week"
+)
+
+# Keep the seven required source columns before applying presentation labels.
 feature_drift_columns <- c(
   "Brand",
   "Feature",
@@ -384,7 +394,30 @@ if (length(missing_feature_columns) > 0L) {
   )
 }
 
-feature_drift_report <- feature_drift_report[, ..feature_drift_columns]
+# Exclude any legacy or unapproved feature rows from the workbook.
+feature_drift_report <- feature_drift_report[
+  Feature %in% approved_feature_order
+]
+
+# Preserve a predictable feature order within each brand.
+feature_drift_report[, Feature_Order := match(Feature, approved_feature_order)]
+setorder(feature_drift_report, Brand, Feature_Order)
+feature_drift_report[, Feature_Order := NULL]
+
+# Use readable Excel column headers; source field names remain unchanged upstream.
+setnames(
+  feature_drift_report,
+  old = feature_drift_columns,
+  new = c(
+    "Brand",
+    "Feature",
+    "Current Month Median",
+    "Previous Month Median",
+    "Current Month Change (%)",
+    "Last Year's Change (%)",
+    "Difference vs Last Year (pp)"
+  )
+)
 
 # Business-facing label for the legacy PAGODA source population.
 if ("Brand" %in% names(model_accuracy_report)) {
@@ -425,8 +458,8 @@ overall_monthly_status <- status_from_vector(c(
 all_model_accuracy <- model_accuracy_report[Brand == "ALL BRANDS"]
 
 feature_summary_text <- paste0(
-  nrow(feature_drift_report),
-  " input features compared using median values; current month vs previous month and same comparison last year."
+  uniqueN(feature_drift_report$Feature),
+  " approved input features compared using median values by brand; current month vs previous month and the equivalent comparison last year."
 )
 
 executive_summary <- data.table(
@@ -505,18 +538,22 @@ traffic_definitions <- data.table(
 
 feature_definitions <- data.table(
   Field = c(
-    "Brand", "Feature", "Current_Month_Median",
-    "Previous_Month_Median", "Current_Month_Change_Percent",
-    "Last_Year_Change_Percent", "Difference_vs_Last_Year_pp"
+    "Brand",
+    "Feature",
+    "Current Month Median",
+    "Previous Month Median",
+    "Current Month Change (%)",
+    "Last Year's Change (%)",
+    "Difference vs Last Year (pp)"
   ),
   Business_Definition = c(
     "Business population being monitored.",
-    "Model input feature shown with a business-friendly label.",
-    "Typical (median) feature value in the current reporting month.",
-    "Typical (median) feature value in the previous fiscal month.",
-    "Percentage change in the median from the previous month to the current month.",
-    "Percentage change in the median across the equivalent two fiscal months last year.",
-    "Current monthly percentage change minus last year's monthly percentage change, in percentage points."
+    "One of the six approved input features shown with a business-friendly name.",
+    "Median feature value in the current reporting fiscal month.",
+    "Median feature value in the previous fiscal month.",
+    "Percentage change in the feature median from the previous month to the current month.",
+    "Percentage change in the feature median across the equivalent two fiscal months last year.",
+    "Current monthly percentage change minus last year's monthly percentage change, expressed in percentage points."
   )
 )
 
@@ -642,7 +679,7 @@ feature_comparison_subtitle <- paste0(
   feature_result$last_year_current_fiscal_month, " vs FY",
   feature_result$last_year_previous_fiscal_year, " ",
   feature_result$last_year_previous_fiscal_month,
-  " | Median-based comparison using ", feature_result$elapsed_days_compared,
+  " | Six approved features; median-based comparison using ", feature_result$elapsed_days_compared,
   " elapsed fiscal days per period. Results grouped by brand."
 )
 add_report_sheet(
@@ -657,9 +694,11 @@ format_columns(
   "3 Feature Drift",
   feature_drift_report,
   c(
-    "Current_Month_Median", "Previous_Month_Median",
-    "Current_Month_Change_Percent", "Last_Year_Change_Percent",
-    "Difference_vs_Last_Year_pp"
+    "Current Month Median",
+    "Previous Month Median",
+    "Current Month Change (%)",
+    "Last Year's Change (%)",
+    "Difference vs Last Year (pp)"
   ),
   decimal_style
 )
