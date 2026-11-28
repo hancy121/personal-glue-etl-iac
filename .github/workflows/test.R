@@ -120,10 +120,7 @@ MIN_FINITE_VALUES <- 1L
 CANDIDATE_FEATURES <- c(
   "sales",
   "transactions_cnt",
-  "sales_usd",
-  "sales_transactions",
   "trans_ratio",
-  "day_of_week",
   "lag7_traff",
   "avg_traffic_date",
   "avg_traffic_dow"
@@ -1274,10 +1271,7 @@ calculate_change_percent <- function(current_value, previous_value) {
 feature_labels <- c(
   sales = "Sales",
   transactions_cnt = "Transaction Count",
-  sales_usd = "Sales (USD)",
-  sales_transactions = "Sales Transactions",
   trans_ratio = "Transaction Ratio",
-  day_of_week = "Day of Week",
   lag7_traff = "Traffic 7 Days Earlier",
   avg_traffic_date = "Average Traffic per Date",
   avg_traffic_dow = "Average Traffic by Day of Week"
