@@ -1197,10 +1197,36 @@ expected_month_dates <- month_calendar[
 # BUILD FULL-MONTH ACTUAL-TRAFFIC EVALUATION POPULATION
 # =============================================================================
 
-# Every mapped, complete, non-negative actual-traffic store-day in the
-# reporting month is eligible. Do not restrict the population to unseen stores
-# or dates after the training cutoff; those filters caused only a small subset
-# of the month's eligible actual traffic to be evaluated.
+# Build the eligible population directly from Stage 3. The previous revision
+# referenced candidate_actual_rows without creating it, which caused the
+# runtime error: object 'candidate_actual_rows' not found.
+candidate_actual_rows <- copy(
+  stage3[
+    fiscal_year == REPORT_FY &
+      fiscal_month == REPORT_MONTH &
+      trans_date >= MONTH_START &
+      trans_date <= MONTH_THROUGH &
+      complete_day_status == "complete" &
+      Mapping_Status == "MAPPED" &
+      !is.na(traffic_out) &
+      is.finite(traffic_out) &
+      traffic_out >= 0
+  ]
+)
+
+if (nrow(candidate_actual_rows) == 0L) {
+  stop(
+    "No eligible mapped, complete actual-traffic store-days were found in the reporting month.",
+    call. = FALSE
+  )
+}
+
+candidate_actual_rows[
+  , Actual_Traffic := as.numeric(traffic_out)
+]
+
+# Evaluate every eligible row; do not restrict the population to unseen stores
+# or dates after the training cutoff.
 accuracy_data <- copy(candidate_actual_rows)
 
 evaluation_method <-
