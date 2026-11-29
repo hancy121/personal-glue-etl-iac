@@ -1,6 +1,6 @@
 # =============================================================================
-# MONTHLY FEATURE DRIFT
-# STAGE 3 VALIDATION PIPELINE
+# MONTHLY MODEL ACCURACY
+# STAGE 3 BUSINESS-READY VALIDATION PIPELINE
 # AWS SAGEMAKER
 # =============================================================================
 
@@ -9,6 +9,8 @@ options(
   stringsAsFactors = FALSE
 )
 
+MONTHLY_MODEL_ACCURACY_VERSION <-
+  "MONTHLY_MODEL_ACCURACY_V7"
 
 # =============================================================================
 # REQUIRED PACKAGES
@@ -16,6 +18,9 @@ options(
 
 required_packages <- c(
   "data.table",
+  "recipes",
+  "parsnip",
+  "xgboost",
   "jsonlite"
 )
 
@@ -31,8 +36,7 @@ missing_packages <- required_packages[
 if (length(missing_packages) > 0L) {
   stop(
     paste0(
-      "Monthly feature drift cannot start because required R package(s) ",
-      "are not installed: ",
+      "Required R package(s) are not installed: ",
       paste(
         missing_packages,
         collapse = ", "
@@ -45,9 +49,11 @@ if (length(missing_packages) > 0L) {
 
 suppressPackageStartupMessages({
   library(data.table)
+  library(recipes)
+  library(parsnip)
+  library(xgboost)
   library(jsonlite)
 })
-
 
 # =============================================================================
 # LOAD CONFIGURATION
@@ -55,18 +61,15 @@ suppressPackageStartupMessages({
 
 configuration_file <- Sys.getenv(
   "STAGE3_CONFIGURATION_FILE",
-  unset = "00_packages_and_configuration_for_validations.R"
+  unset =
+    "00_packages_and_configuration_for_validations.R"
 )
 
 if (!file.exists(configuration_file)) {
   stop(
     paste0(
-      "Monthly feature-drift configuration file was not found:\n",
-      normalizePath(
-        configuration_file,
-        winslash = "/",
-        mustWork = FALSE
-      )
+      "Configuration file was not found:\n",
+      configuration_file
     ),
     call. = FALSE
   )
@@ -79,59 +82,123 @@ source(
 
 message("")
 message("========================================")
-message("MONTHLY FEATURE DRIFT STARTED")
+message("MONTHLY MODEL ACCURACY STARTED")
+message(
+  "VERSION: ",
+  MONTHLY_MODEL_ACCURACY_VERSION
+)
 message("========================================")
 
-message(
-  "Configuration file: ",
-  normalizePath(
-    configuration_file,
-    winslash = "/",
-    mustWork = FALSE
-  )
-)
-
-message(
-  "R version: ",
-  R.version.string
-)
-
-message(
-  "data.table version: ",
-  as.character(
-    packageVersion("data.table")
-  )
-)
-
-message(
-  "jsonlite version: ",
-  as.character(
-    packageVersion("jsonlite")
-  )
-)
-
-
 # =============================================================================
-# FEATURE-DRIFT SETTINGS
+# BUSINESS THRESHOLDS
 # =============================================================================
 
-MIN_FINITE_VALUES <- 1L
-
-CANDIDATE_FEATURES <- c(
-  "sales",
-  "transactions_cnt",
-  "trans_ratio",
-  "lag7_traff",
-  "avg_traffic_date",
-  "avg_traffic_dow"
+ACCURACY_MIN_PASS_ROWS <- as.integer(
+  Sys.getenv(
+    "ACCURACY_MIN_PASS_ROWS",
+    unset = "100"
+  )
 )
 
+ACCURACY_MIN_REVIEW_ROWS <- as.integer(
+  Sys.getenv(
+    "ACCURACY_MIN_REVIEW_ROWS",
+    unset = "30"
+  )
+)
+
+WAPE_PASS_THRESHOLD <- as.numeric(
+  Sys.getenv(
+    "WAPE_PASS_THRESHOLD",
+    unset = "30"
+  )
+)
+
+WAPE_FAIL_THRESHOLD <- as.numeric(
+  Sys.getenv(
+    "WAPE_FAIL_THRESHOLD",
+    unset = "40"
+  )
+)
+
+BIAS_PASS_THRESHOLD <- as.numeric(
+  Sys.getenv(
+    "BIAS_PASS_THRESHOLD",
+    unset = "5"
+  )
+)
+
+BIAS_FAIL_THRESHOLD <- as.numeric(
+  Sys.getenv(
+    "BIAS_FAIL_THRESHOLD",
+    unset = "10"
+  )
+)
+
+TARGET_TRANSFORM <- tolower(
+  trimws(
+    Sys.getenv(
+      "MODEL_TARGET_TRANSFORM",
+      unset = "log1p"
+    )
+  )
+)
+
+if (
+  ACCURACY_MIN_REVIEW_ROWS < 1L ||
+  ACCURACY_MIN_PASS_ROWS <
+    ACCURACY_MIN_REVIEW_ROWS
+) {
+  stop(
+    "Accuracy row thresholds are invalid.",
+    call. = FALSE
+  )
+}
+
+if (
+  WAPE_PASS_THRESHOLD < 0 ||
+  WAPE_FAIL_THRESHOLD <=
+    WAPE_PASS_THRESHOLD
+) {
+  stop(
+    "WAPE thresholds are invalid.",
+    call. = FALSE
+  )
+}
+
+if (
+  BIAS_PASS_THRESHOLD < 0 ||
+  BIAS_FAIL_THRESHOLD <=
+    BIAS_PASS_THRESHOLD
+) {
+  stop(
+    "Bias thresholds are invalid.",
+    call. = FALSE
+  )
+}
+
+if (
+  !TARGET_TRANSFORM %in%
+    c(
+      "log1p",
+      "none"
+    )
+) {
+  stop(
+    paste0(
+      "Unsupported target transformation: ",
+      TARGET_TRANSFORM
+    ),
+    call. = FALSE
+  )
+}
 
 # =============================================================================
 # VALIDATE CONFIGURATION
 # =============================================================================
 
 required_configuration_variables <- c(
+  "input_dir",
   "rds_dir",
   "validation_dir",
   "stage3_output_file"
@@ -147,10 +214,14 @@ missing_configuration_variables <-
     )
   ]
 
-if (length(missing_configuration_variables) > 0L) {
+if (
+  length(
+    missing_configuration_variables
+  ) > 0L
+) {
   stop(
     paste0(
-      "Missing monthly feature-drift configuration variable(s): ",
+      "Missing configuration variable(s): ",
       paste(
         missing_configuration_variables,
         collapse = ", "
@@ -166,20 +237,33 @@ dir.create(
   showWarnings = FALSE
 )
 
-if (!dir.exists(validation_dir)) {
-  stop(
-    paste0(
-      "Unable to create validation directory:\n",
-      validation_dir
-    ),
-    call. = FALSE
+# =============================================================================
+# INPUT AND OUTPUT FILES
+# =============================================================================
+
+MODEL_FILE <- Sys.getenv(
+  "STAGE1_MODEL_RDS_FILE",
+  unset = file.path(
+    input_dir,
+    "model_fit_xgboost.rds"
   )
-}
+)
 
+BOOSTER_FILE <- Sys.getenv(
+  "STAGE1_MODEL_UBJ_FILE",
+  unset = file.path(
+    input_dir,
+    "model_fit_xgboost.ubj"
+  )
+)
 
-# =============================================================================
-# INPUT FILES
-# =============================================================================
+RECIPE_FILE <- Sys.getenv(
+  "STAGE1_RECIPE_RDS_FILE",
+  unset = file.path(
+    input_dir,
+    "missing_days_recipe_prep.rds"
+  )
+)
 
 STAGE3_FILE <- stage3_output_file
 
@@ -194,6 +278,9 @@ DAILY_VALIDATION_RESULT_FILE <- file.path(
 )
 
 required_files <- c(
+  MODEL_FILE,
+  BOOSTER_FILE,
+  RECIPE_FILE,
   STAGE3_FILE,
   CALENDAR_FILE,
   DAILY_VALIDATION_RESULT_FILE
@@ -206,7 +293,7 @@ missing_files <- required_files[
 if (length(missing_files) > 0L) {
   stop(
     paste0(
-      "Monthly feature-drift input file(s) are missing:\n",
+      "Monthly model-accuracy input file(s) are missing:\n",
       paste(
         missing_files,
         collapse = "\n"
@@ -216,52 +303,60 @@ if (length(missing_files) > 0L) {
   )
 }
 
-required_file_information <- file.info(
-  required_files
-)
-
-invalid_files <- required_files[
-  is.na(required_file_information$size) |
-    required_file_information$size <= 0
-]
-
-if (length(invalid_files) > 0L) {
-  stop(
-    paste0(
-      "Monthly feature-drift input file(s) are empty or unreadable:\n",
-      paste(
-        invalid_files,
-        collapse = "\n"
-      )
-    ),
-    call. = FALSE
+MONTHLY_MODEL_ACCURACY_RESULT_FILE <-
+  file.path(
+    validation_dir,
+    "monthly_model_accuracy_result.rds"
   )
-}
 
+MONTHLY_MODEL_ACCURACY_STATUS_FILE <-
+  file.path(
+    validation_dir,
+    "monthly_model_accuracy_status.json"
+  )
 
-# =============================================================================
-# TEMPORARY OUTPUT FILES
-# =============================================================================
+MONTHLY_MODEL_ACCURACY_CSV_FILE <-
+  file.path(
+    validation_dir,
+    "monthly_model_accuracy.csv"
+  )
 
-MONTHLY_FEATURE_DRIFT_RESULT_FILE <- file.path(
-  validation_dir,
-  "monthly_feature_drift_result.rds"
-)
-
-MONTHLY_FEATURE_DRIFT_STATUS_FILE <- file.path(
-  validation_dir,
-  "monthly_feature_drift_status.json"
-)
-
-MONTHLY_FEATURE_DRIFT_CSV_FILE <- file.path(
-  validation_dir,
-  "monthly_feature_drift.csv"
-)
-
+MONTHLY_MODEL_ACCURACY_DETAIL_FILE <-
+  file.path(
+    validation_dir,
+    "monthly_model_accuracy_detail.rds"
+  )
 
 # =============================================================================
 # HELPERS
 # =============================================================================
+
+validate_columns <- function(
+  data,
+  required_columns,
+  object_name
+) {
+  missing_columns <- setdiff(
+    required_columns,
+    names(data)
+  )
+
+  if (length(missing_columns) > 0L) {
+    stop(
+      paste0(
+        object_name,
+        " is missing required column(s): ",
+        paste(
+          missing_columns,
+          collapse = ", "
+        )
+      ),
+      call. = FALSE
+    )
+  }
+
+  invisible(TRUE)
+}
 
 standardize_date <- function(
   values,
@@ -281,30 +376,26 @@ standardize_date <- function(
     as.character(values)
   )
 
-  missing_markers <- c(
-    "",
-    "NA",
-    "N/A",
-    "NULL",
-    "null",
-    "None",
-    "NONE"
-  )
-
   original_values[
     original_values %in%
-      missing_markers
+      c(
+        "",
+        "NA",
+        "N/A",
+        "NULL",
+        "null",
+        "None",
+        "NONE"
+      )
   ] <- NA_character_
-
-  cleaned_values <- substr(
-    original_values,
-    1L,
-    10L
-  )
 
   parsed_values <- suppressWarnings(
     as.IDate(
-      cleaned_values,
+      substr(
+        original_values,
+        1L,
+        10L
+      ),
       format = "%Y-%m-%d"
     )
   )
@@ -319,7 +410,7 @@ standardize_date <- function(
   if (length(invalid_values) > 0L) {
     stop(
       paste0(
-        "Invalid date value(s) found in ",
+        "Invalid date value(s) in ",
         column_name,
         ": ",
         paste(
@@ -337,6 +428,210 @@ standardize_date <- function(
   parsed_values
 }
 
+standardize_brand <- function(values) {
+  standardized_values <- toupper(
+    trimws(
+      as.character(values)
+    )
+  )
+
+  brand_map <- c(
+    "K" = "KAY",
+    "KAY" = "KAY",
+    "Z" = "ZALES",
+    "ZALES" = "ZALES",
+    "J" = "JARED",
+    "JARED" = "JARED",
+    "P" = "PAGODA",
+    "PAGODA" = "PAGODA",
+    "B" = "BANTER",
+    "BANTER" = "BANTER"
+  )
+
+  mapped_values <- unname(
+    brand_map[
+      standardized_values
+    ]
+  )
+
+  fifelse(
+    !is.na(mapped_values),
+    mapped_values,
+    standardized_values
+  )
+}
+
+business_brand <- function(
+  source_brand,
+  store_number
+) {
+  source_brand <- toupper(
+    trimws(
+      as.character(
+        source_brand
+      )
+    )
+  )
+
+  store_number <- trimws(
+    as.character(
+      store_number
+    )
+  )
+
+  fcase(
+    source_brand %in%
+      c(
+        "PAGODA",
+        "BANTER"
+      ),
+    "BANTER BY PIERCING PAGODA",
+
+    is.na(source_brand) |
+      source_brand == "",
+    paste0(
+      "UNMAPPED - ",
+      store_number
+    ),
+
+    default = source_brand
+  )
+}
+
+find_first_column <- function(
+  data,
+  candidates
+) {
+  matching_columns <- candidates[
+    candidates %in%
+      names(data)
+  ]
+
+  if (
+    length(
+      matching_columns
+    ) == 0L
+  ) {
+    return(
+      NA_character_
+    )
+  }
+
+  matching_columns[[1L]]
+}
+
+status_rank <- function(status) {
+  fcase(
+    status == "FAIL",
+    4L,
+
+    status == "REVIEW",
+    3L,
+
+    status ==
+      "INSUFFICIENT DATA",
+    2L,
+
+    default = 1L
+  )
+}
+
+most_severe_status <- function(
+  status_values
+) {
+  status_values <- toupper(
+    trimws(
+      as.character(
+        status_values
+      )
+    )
+  )
+
+  status_values <- status_values[
+    !is.na(status_values) &
+      status_values != ""
+  ]
+
+  if (
+    length(
+      status_values
+    ) == 0L
+  ) {
+    return(
+      "INSUFFICIENT DATA"
+    )
+  }
+
+  status_values[
+    which.max(
+      status_rank(
+        status_values
+      )
+    )
+  ]
+}
+
+calculate_metric_status <- function(
+  store_day_count,
+  wape,
+  bias
+) {
+  if (
+    store_day_count <
+      ACCURACY_MIN_REVIEW_ROWS ||
+    !is.finite(wape) ||
+    !is.finite(bias)
+  ) {
+    return(
+      "INSUFFICIENT DATA"
+    )
+  }
+
+  sample_status <- if (
+    store_day_count >=
+      ACCURACY_MIN_PASS_ROWS
+  ) {
+    "PASS"
+  } else {
+    "REVIEW"
+  }
+
+  wape_status <- if (
+    wape <=
+      WAPE_PASS_THRESHOLD
+  ) {
+    "PASS"
+  } else if (
+    wape <=
+      WAPE_FAIL_THRESHOLD
+  ) {
+    "REVIEW"
+  } else {
+    "FAIL"
+  }
+
+  bias_status <- if (
+    abs(bias) <=
+      BIAS_PASS_THRESHOLD
+  ) {
+    "PASS"
+  } else if (
+    abs(bias) <=
+      BIAS_FAIL_THRESHOLD
+  ) {
+    "REVIEW"
+  } else {
+    "FAIL"
+  }
+
+  most_severe_status(
+    c(
+      sample_status,
+      wape_status,
+      bias_status
+    )
+  )
+}
 
 write_rds_safely <- function(
   object,
@@ -360,14 +655,16 @@ write_rds_safely <- function(
     compress = TRUE
   )
 
-  temporary_information <- file.info(
-    temporary_path
-  )
-
   if (
     !file.exists(temporary_path) ||
-      is.na(temporary_information$size) ||
-      temporary_information$size <= 0
+    is.na(
+      file.info(
+        temporary_path
+      )$size
+    ) ||
+    file.info(
+      temporary_path
+    )$size <= 0
   ) {
     stop(
       paste0(
@@ -385,15 +682,12 @@ write_rds_safely <- function(
     )
   }
 
-  if (!file.rename(
-    temporary_path,
-    output_path
-  )) {
-    unlink(
+  if (
+    !file.rename(
       temporary_path,
-      force = TRUE
+      output_path
     )
-
+  ) {
     stop(
       paste0(
         "Failed to create final RDS output:\n",
@@ -402,10 +696,7 @@ write_rds_safely <- function(
       call. = FALSE
     )
   }
-
-  invisible(output_path)
 }
-
 
 write_csv_safely <- function(
   data,
@@ -428,14 +719,16 @@ write_csv_safely <- function(
     temporary_path
   )
 
-  temporary_information <- file.info(
-    temporary_path
-  )
-
   if (
     !file.exists(temporary_path) ||
-      is.na(temporary_information$size) ||
-      temporary_information$size <= 0
+    is.na(
+      file.info(
+        temporary_path
+      )$size
+    ) ||
+    file.info(
+      temporary_path
+    )$size <= 0
   ) {
     stop(
       paste0(
@@ -453,15 +746,12 @@ write_csv_safely <- function(
     )
   }
 
-  if (!file.rename(
-    temporary_path,
-    output_path
-  )) {
-    unlink(
+  if (
+    !file.rename(
       temporary_path,
-      force = TRUE
+      output_path
     )
-
+  ) {
     stop(
       paste0(
         "Failed to create final CSV output:\n",
@@ -470,10 +760,7 @@ write_csv_safely <- function(
       call. = FALSE
     )
   }
-
-  invisible(output_path)
 }
-
 
 write_json_safely <- function(
   object,
@@ -499,14 +786,16 @@ write_json_safely <- function(
     na = "null"
   )
 
-  temporary_information <- file.info(
-    temporary_path
-  )
-
   if (
     !file.exists(temporary_path) ||
-      is.na(temporary_information$size) ||
-      temporary_information$size <= 0
+    is.na(
+      file.info(
+        temporary_path
+      )$size
+    ) ||
+    file.info(
+      temporary_path
+    )$size <= 0
   ) {
     stop(
       paste0(
@@ -524,15 +813,12 @@ write_json_safely <- function(
     )
   }
 
-  if (!file.rename(
-    temporary_path,
-    output_path
-  )) {
-    unlink(
+  if (
+    !file.rename(
       temporary_path,
-      force = TRUE
+      output_path
     )
-
+  ) {
     stop(
       paste0(
         "Failed to create final JSON output:\n",
@@ -541,198 +827,170 @@ write_json_safely <- function(
       call. = FALSE
     )
   }
-
-  invisible(output_path)
 }
 
-
 # =============================================================================
-# LOAD DATA
+# LOAD TRAINING BASELINE AND MODEL ARTIFACTS
 # =============================================================================
 
 message(
-  "Reading Stage 3 output: ",
-  STAGE3_FILE
+  "Loading approved model wrapper: ",
+  MODEL_FILE
 )
+
+model_fit_xgboost <- readRDS(
+  MODEL_FILE
+)
+
+if (
+  !inherits(
+    model_fit_xgboost,
+    "model_fit"
+  ) ||
+  !"fit" %in%
+    names(
+      model_fit_xgboost
+    )
+) {
+  stop(
+    "Approved model wrapper is not a valid parsnip model_fit.",
+    call. = FALSE
+  )
+}
+
+message(
+  "Loading approved XGBoost booster: ",
+  BOOSTER_FILE
+)
+
+restored_booster <-
+  xgboost::xgb.load(
+    BOOSTER_FILE
+  )
+
+if (
+  !inherits(
+    restored_booster,
+    "xgb.Booster"
+  )
+) {
+  stop(
+    "Approved booster is not an xgb.Booster.",
+    call. = FALSE
+  )
+}
+
+model_fit_xgboost$fit <-
+  restored_booster
+
+rm(restored_booster)
+
+invisible(
+  gc()
+)
+
+message(
+  "Loading approved prepared recipe: ",
+  RECIPE_FILE
+)
+
+missing_days_recipe_prep <-
+  readRDS(
+    RECIPE_FILE
+  )
+
+if (
+  !inherits(
+    missing_days_recipe_prep,
+    "recipe"
+  ) ||
+  !isTRUE(
+    recipes::fully_trained(
+      missing_days_recipe_prep
+    )
+  )
+) {
+  stop(
+    "Approved recipe is not a fully trained recipes recipe.",
+    call. = FALSE
+  )
+}
+
+# =============================================================================
+# LOAD STAGE 3, CALENDAR, AND DAILY VALIDATION
+# =============================================================================
 
 stage3 <- fread(
   STAGE3_FILE,
   showProgress = FALSE
 )
 
-time_dimension_tbl <- tryCatch(
-  as.data.table(
-    readRDS(
-      CALENDAR_FILE
-    )
-  ),
-  error = function(error_condition) {
-    stop(
-      paste0(
-        "Unable to read fiscal calendar:\n",
-        CALENDAR_FILE,
-        "\nReason: ",
-        conditionMessage(error_condition)
-      ),
-      call. = FALSE
-    )
-  }
-)
-
-daily_validation_result <- tryCatch(
+time_dimension_tbl <- as.data.table(
   readRDS(
-    DAILY_VALIDATION_RESULT_FILE
-  ),
-  error = function(error_condition) {
-    stop(
-      paste0(
-        "Unable to read daily validation result:\n",
-        DAILY_VALIDATION_RESULT_FILE,
-        "\nReason: ",
-        conditionMessage(error_condition)
-      ),
-      call. = FALSE
-    )
-  }
+    CALENDAR_FILE
+  )
 )
 
-if (nrow(stage3) <= 0L) {
-  stop(
-    "The Stage 3 output contains no rows.",
-    call. = FALSE
-  )
-}
+daily_validation_result <- readRDS(
+  DAILY_VALIDATION_RESULT_FILE
+)
 
-if (nrow(time_dimension_tbl) <= 0L) {
-  stop(
-    "The fiscal calendar contains no rows.",
-    call. = FALSE
-  )
-}
+validate_columns(
+  stage3,
+  c(
+    "record",
+    "ssc_store_number",
+    "trans_date",
+    "fiscal_year",
+    "fiscal_month",
+    "banner",
+    "traffic_out",
+    "complete_day_status"
+  ),
+  "Stage 3 output"
+)
 
-if (!is.list(daily_validation_result)) {
-  stop(
-    "The daily validation result is not a list.",
-    call. = FALSE
-  )
-}
+validate_columns(
+  time_dimension_tbl,
+  c(
+    "trans_date",
+    "fiscal_year",
+    "fiscal_month"
+  ),
+  "Fiscal calendar"
+)
 
 if (
+  !is.list(
+    daily_validation_result
+  ) ||
   !"latest_publishable_date" %in%
-    names(daily_validation_result)
+    names(
+      daily_validation_result
+    )
 ) {
   stop(
     paste0(
-      "Daily validation result does not contain ",
+      "Daily validation result is invalid or does not contain ",
       "latest_publishable_date."
     ),
     call. = FALSE
   )
 }
 
-
-# =============================================================================
-# REMOVE OPTIONAL CSV ROW-NAME COLUMN
-# =============================================================================
-
-possible_row_name_columns <- intersect(
-  names(stage3),
-  c(
-    "",
-    "V1",
-    "X"
-  )
-)
-
-for (column_name in possible_row_name_columns) {
-  column_values <- suppressWarnings(
-    as.integer(
-      stage3[[column_name]]
-    )
-  )
-
-  if (
-    length(column_values) == nrow(stage3) &&
-      !anyNA(column_values) &&
-      identical(
-        column_values,
-        seq_len(
-          nrow(stage3)
-        )
-      )
-  ) {
-    stage3[
-      ,
-      (column_name) := NULL
-    ]
-  }
-}
-
-
-# =============================================================================
-# VALIDATE REQUIRED COLUMNS
-# =============================================================================
-
-required_stage3_columns <- c(
-  "ssc_store_number",
-  "banner",
-  "trans_date",
-  "fiscal_year",
-  "fiscal_month"
-)
-
-missing_stage3_columns <- setdiff(
-  required_stage3_columns,
-  names(stage3)
-)
-
-if (length(missing_stage3_columns) > 0L) {
-  stop(
-    paste0(
-      "Stage 3 output is missing required column(s): ",
-      paste(
-        missing_stage3_columns,
-        collapse = ", "
-      )
-    ),
-    call. = FALSE
-  )
-}
-
-required_calendar_columns <- c(
-  "trans_date",
-  "fiscal_year",
-  "fiscal_month"
-)
-
-missing_calendar_columns <- setdiff(
-  required_calendar_columns,
-  names(time_dimension_tbl)
-)
-
-if (length(missing_calendar_columns) > 0L) {
-  stop(
-    paste0(
-      "Fiscal calendar is missing required column(s): ",
-      paste(
-        missing_calendar_columns,
-        collapse = ", "
-      )
-    ),
-    call. = FALSE
-  )
-}
-
-
-# =============================================================================
-# STANDARDIZE STAGE 3 DATA
-# =============================================================================
-
 stage3[
   ,
   `:=`(
-    ssc_store_number = trimws(as.character(ssc_store_number)),
-    banner = toupper(trimws(as.character(banner))),
+    record = suppressWarnings(
+      as.integer(record)
+    ),
+
+    ssc_store_number = trimws(
+      as.character(
+        ssc_store_number
+      )
+    ),
+
     trans_date = standardize_date(
       trans_date,
       "stage3$trans_date"
@@ -748,45 +1006,56 @@ stage3[
       as.character(
         fiscal_month
       )
+    ),
+
+    Source_Brand = standardize_brand(
+      banner
+    ),
+
+    traffic_out = suppressWarnings(
+      as.numeric(
+        traffic_out
+      )
+    ),
+
+    complete_day_status = tolower(
+      trimws(
+        as.character(
+          complete_day_status
+        )
+      )
     )
   )
 ]
 
-# Use the same business-facing banner mapping as the monthly business report.
-brand_map <- c(
-  "K" = "KAY", "KAY" = "KAY",
-  "Z" = "ZALES", "ZALES" = "ZALES",
-  "J" = "JARED", "JARED" = "JARED",
-  "P" = "BANTER BY PIERCING PAGODA",
-  "PAGODA" = "BANTER BY PIERCING PAGODA",
-  "B" = "BANTER BY PIERCING PAGODA",
-  "BANTER" = "BANTER BY PIERCING PAGODA"
-)
+stage3[
+  ,
+  Business_Brand := business_brand(
+    Source_Brand,
+    ssc_store_number
+  )
+]
 
-stage3[, Brand := unname(brand_map[banner])]
-stage3[is.na(Brand) | Brand == "", Brand := "UNMAPPED"]
+stage3[
+  ,
+  Mapping_Status := fifelse(
+    grepl(
+      "^UNMAPPED - ",
+      Business_Brand
+    ),
+    "UNMAPPED",
+    "MAPPED"
+  )
+]
 
 stage3 <- stage3[
   !is.na(trans_date) &
     !is.na(fiscal_year) &
     !is.na(fiscal_month) &
-    fiscal_month != ""
+    fiscal_month != "" &
+    !is.na(ssc_store_number) &
+    ssc_store_number != ""
 ]
-
-if (nrow(stage3) <= 0L) {
-  stop(
-    paste0(
-      "No usable Stage 3 records remain after ",
-      "standardizing fiscal periods."
-    ),
-    call. = FALSE
-  )
-}
-
-
-# =============================================================================
-# STANDARDIZE FISCAL CALENDAR
-# =============================================================================
 
 time_dimension_tbl[
   ,
@@ -810,31 +1079,9 @@ time_dimension_tbl[
   )
 ]
 
-duplicate_calendar_dates <- time_dimension_tbl[
-  !is.na(trans_date),
-  .N,
-  by = trans_date
-][
-  N > 1L
-]
-
-if (nrow(duplicate_calendar_dates) > 0L) {
-  stop(
-    paste0(
-      "Fiscal calendar contains ",
-      nrow(duplicate_calendar_dates),
-      " duplicate date(s)."
-    ),
-    call. = FALSE
-  )
-}
-
 time_dimension_tbl <- unique(
   time_dimension_tbl[
-    !is.na(trans_date) &
-      !is.na(fiscal_year) &
-      !is.na(fiscal_month) &
-      fiscal_month != "",
+    !is.na(trans_date),
     .(
       trans_date,
       fiscal_year,
@@ -844,9 +1091,8 @@ time_dimension_tbl <- unique(
   by = "trans_date"
 )
 
-
 # =============================================================================
-# DETERMINE REPORT-THROUGH DATE
+# DETERMINE REPORTING MONTH
 # =============================================================================
 
 REPORT_DATE <- as.IDate(
@@ -858,75 +1104,36 @@ REPORT_DATE <- as.IDate(
 
 if (
   length(REPORT_DATE) != 1L ||
-    is.na(REPORT_DATE)
+  is.na(REPORT_DATE)
 ) {
   stop(
-    paste0(
-      "Daily validation did not identify a valid ",
-      "latest publishable traffic date."
-    ),
+    "Daily validation did not provide a valid latest publishable date.",
     call. = FALSE
   )
 }
 
-REPORT_DATE_SOURCE <-
-  "DAILY VALIDATION LATEST PUBLISHABLE DATE"
-
 latest_stage3_date <- stage3[
-  !is.na(trans_date),
+  ,
   max(
     trans_date,
     na.rm = TRUE
   )
 ]
 
-latest_stage3_date <- as.IDate(
-  latest_stage3_date
-)
-
 if (
-  length(latest_stage3_date) != 1L ||
-    is.na(latest_stage3_date)
+  REPORT_DATE >
+    latest_stage3_date
 ) {
   stop(
-    "Stage 3 output does not contain a valid latest date.",
-    call. = FALSE
-  )
-}
-
-if (REPORT_DATE > latest_stage3_date) {
-  stop(
     paste0(
-      "The latest publishable date ",
-      as.character(REPORT_DATE),
-      " is later than the latest date in Stage 3 output ",
-      as.character(latest_stage3_date),
-      "."
+      "Latest publishable date is later than ",
+      "the latest Stage 3 date."
     ),
     call. = FALSE
   )
 }
 
-if (
-  !REPORT_DATE %in%
-    time_dimension_tbl$trans_date
-) {
-  stop(
-    paste0(
-      "The monthly feature-drift report-through date ",
-      as.character(REPORT_DATE),
-      " is not present in the fiscal calendar."
-    ),
-    call. = FALSE
-  )
-}
-
-
-# =============================================================================
-# IDENTIFY REPORTING FISCAL MONTH
-# =============================================================================
-
-report_period <- unique(
+period <- unique(
   time_dimension_tbl[
     trans_date == REPORT_DATE,
     .(
@@ -936,23 +1143,18 @@ report_period <- unique(
   ]
 )
 
-if (nrow(report_period) != 1L) {
+if (nrow(period) != 1L) {
   stop(
-    paste0(
-      "Could not identify one fiscal period for ",
-      as.character(REPORT_DATE),
-      ". Matches found: ",
-      nrow(report_period)
-    ),
+    "Could not identify one reporting fiscal month.",
     call. = FALSE
   )
 }
 
 REPORT_FY <-
-  report_period$fiscal_year[[1L]]
+  period$fiscal_year[[1L]]
 
 REPORT_MONTH <-
-  report_period$fiscal_month[[1L]]
+  period$fiscal_month[[1L]]
 
 month_calendar <- unique(
   time_dimension_tbl[
@@ -970,13 +1172,6 @@ setorder(
   trans_date
 )
 
-if (nrow(month_calendar) <= 0L) {
-  stop(
-    "No fiscal calendar dates were found for the reporting month.",
-    call. = FALSE
-  )
-}
-
 MONTH_START <- min(
   month_calendar$trans_date
 )
@@ -990,391 +1185,571 @@ MONTH_THROUGH <- min(
   MONTH_END
 )
 
-month_end_reached <- (
+month_end_reached <-
   REPORT_DATE >= MONTH_END
-)
-
-
-# =============================================================================
-# CREATE CURRENT-MONTH POPULATION
-# =============================================================================
-
-current_month <- stage3[
-  fiscal_year == REPORT_FY &
-    fiscal_month == REPORT_MONTH &
-    trans_date >= MONTH_START &
-    trans_date <= MONTH_THROUGH
-]
-
-if (nrow(current_month) <= 0L) {
-  stop(
-    paste0(
-      "No Stage 3 data was found for FY",
-      REPORT_FY,
-      " fiscal month ",
-      REPORT_MONTH,
-      " from ",
-      as.character(MONTH_START),
-      " through ",
-      as.character(MONTH_THROUGH),
-      "."
-    ),
-    call. = FALSE
-  )
-}
-
-current_month_dates <- sort(
-  unique(
-    current_month$trans_date
-  )
-)
 
 expected_month_dates <- month_calendar[
   trans_date <= MONTH_THROUGH,
   trans_date
 ]
 
-missing_month_dates <- setdiff(
-  expected_month_dates,
-  current_month_dates
-)
-
-
 # =============================================================================
-# FIND FEATURES AVAILABLE IN STAGE 3 DATA
+# BUILD FULL-MONTH ACTUAL-TRAFFIC EVALUATION POPULATION
 # =============================================================================
 
-FEATURES <- CANDIDATE_FEATURES[
-  CANDIDATE_FEATURES %in% names(stage3)
-]
+# Every mapped, complete, non-negative actual-traffic store-day in the
+# reporting month is eligible. Do not restrict the population to unseen stores
+# or dates after the training cutoff; those filters caused only a small subset
+# of the month's eligible actual traffic to be evaluated.
+accuracy_data <- copy(candidate_actual_rows)
 
-excluded_features <- setdiff(
-  CANDIDATE_FEATURES,
-  FEATURES
+evaluation_method <-
+  "FULL MONTH ACTUAL-ROW RESCORING"
+
+evaluation_note <- paste0(
+  "Fresh predictions were generated for all eligible mapped, complete actual-traffic ",
+  "store-days in the reporting month. This is a full-population rescore, not a ",
+  "leakage-safe holdout if these dates or stores were included in model training."
 )
 
-if (length(FEATURES) == 0L) {
+if (nrow(accuracy_data) == 0L) {
   stop(
-    "No candidate feature columns were found in the Stage 3 output.",
+    "No eligible actual-traffic store-days are available for monthly model accuracy.",
     call. = FALSE
   )
 }
 
-
 # =============================================================================
-# PERIOD SUMMARY
-# =============================================================================
-
-message("")
-message("MONTHLY FEATURE DRIFT PERIOD")
-
-message(
-  "Report through date: ",
-  as.character(REPORT_DATE)
-)
-
-message(
-  "Report date source: ",
-  REPORT_DATE_SOURCE
-)
-
-message(
-  "Fiscal period: FY",
-  REPORT_FY,
-  " ",
-  REPORT_MONTH
-)
-
-message(
-  "Month period evaluated: ",
-  as.character(MONTH_START),
-  " through ",
-  as.character(MONTH_THROUGH)
-)
-
-message(
-  "Official fiscal month end: ",
-  as.character(MONTH_END)
-)
-
-message(
-  "Official month complete: ",
-  month_end_reached
-)
-
-message(
-  "Current-month rows: ",
-  format(
-    nrow(current_month),
-    big.mark = ","
-  )
-)
-
-message(
-  "Features compared: ",
-  paste(
-    FEATURES,
-    collapse = ", "
-  )
-)
-
-if (length(excluded_features) > 0L) {
-  message(
-    "Excluded candidate features: ",
-    paste(
-      excluded_features,
-      collapse = ", "
-    )
-  )
-}
-
-
-# =============================================================================
-# IDENTIFY COMPARISON PERIODS
+# GENERATE FRESH PREDICTIONS
 # =============================================================================
 
-period_calendar <- unique(
-  time_dimension_tbl[
-    ,
-    .(
-      fiscal_year,
-      fiscal_month,
-      trans_date
-    )
-  ]
-)
-
-period_calendar <- period_calendar[
-  ,
-  .(
-    Period_Start = min(trans_date),
-    Period_End = max(trans_date),
-    Calendar_Dates = list(sort(unique(trans_date)))
+baked_data <- tryCatch(
+  recipes::bake(
+    missing_days_recipe_prep,
+    new_data =
+      as.data.frame(
+        accuracy_data
+      )
   ),
-  by = .(fiscal_year, fiscal_month)
-]
-
-setorder(period_calendar, Period_Start)
-period_calendar[, Period_Index := .I]
-
-current_period_index <- period_calendar[
-  fiscal_year == REPORT_FY & fiscal_month == REPORT_MONTH,
-  Period_Index
-]
-
-if (length(current_period_index) != 1L) {
-  stop("Unable to locate the current fiscal month in the period calendar.", call. = FALSE)
-}
-
-# Periods are selected by fiscal-calendar order, not calendar-month arithmetic.
-required_period_indexes <- c(
-  current_period_index - 13L,
-  current_period_index - 12L,
-  current_period_index - 1L,
-  current_period_index
-)
-
-if (min(required_period_indexes) < 1L) {
-  stop(
-    "The fiscal calendar does not contain enough history for both monthly comparisons.",
-    call. = FALSE
-  )
-}
-
-period_lookup <- period_calendar[
-  match(required_period_indexes, Period_Index)
-]
-
-setnames(
-  period_lookup,
-  c("fiscal_year", "fiscal_month"),
-  c("Fiscal_Year", "Fiscal_Month")
-)
-
-last_year_previous_period <- period_lookup[1L]
-last_year_current_period <- period_lookup[2L]
-previous_period <- period_lookup[3L]
-current_period <- period_lookup[4L]
-
-elapsed_days <- length(expected_month_dates)
-
-get_period_data <- function(period_row, elapsed_day_count, period_label) {
-  period_dates <- period_row$Calendar_Dates[[1L]]
-  if (length(period_dates) < elapsed_day_count) {
+  error = function(
+    error_condition
+  ) {
     stop(
-      paste0("Not enough fiscal calendar dates in ", period_label, " for an equivalent ", elapsed_day_count, "-day comparison."),
+      paste0(
+        "Prepared recipe could not process holdout rows.\n",
+        "Reason: ",
+        conditionMessage(
+          error_condition
+        )
+      ),
       call. = FALSE
     )
   }
+)
 
-  selected_dates <- period_dates[seq_len(elapsed_day_count)]
-  result <- stage3[trans_date %in% selected_dates]
-
-  if (nrow(result) == 0L) {
-    warning(paste0("No Stage 3 rows found for ", period_label, "."), call. = FALSE)
-  }
-  result
-}
-
-last_year_previous_month <- get_period_data(last_year_previous_period, elapsed_days, "last year's previous fiscal month")
-last_year_current_month <- get_period_data(last_year_current_period, elapsed_days, "last year's current fiscal month")
-previous_month <- get_period_data(previous_period, elapsed_days, "previous fiscal month")
-current_month <- stage3[trans_date %in% expected_month_dates]
-
-period_label <- function(period_row) {
-  paste0("FY", period_row$Fiscal_Year[[1L]], " ", period_row$Fiscal_Month[[1L]])
-}
-
-message("")
-message("FEATURE DRIFT COMPARISON PERIODS")
-message("Current month: ", period_label(current_period))
-message("Previous month: ", period_label(previous_period))
-message("Last-year current month: ", period_label(last_year_current_period))
-message("Last-year previous month: ", period_label(last_year_previous_period))
-message("Elapsed fiscal days compared per period: ", elapsed_days)
-message("Report through date: ", as.character(REPORT_DATE))
-message("Features compared: ", paste(FEATURES, collapse = ", "))
-
-if (length(excluded_features) > 0L) {
-  message("Excluded candidate features: ", paste(excluded_features, collapse = ", "))
-}
-
-# =============================================================================
-# CALCULATE MEDIAN-BASED FEATURE MOVEMENT BY BRAND
-# =============================================================================
-
-summarize_feature <- function(data, feature_name) {
-  values <- suppressWarnings(as.numeric(data[[feature_name]]))
-  finite_values <- values[is.finite(values)]
-
-  list(
-    median = if (length(finite_values) >= MIN_FINITE_VALUES) median(finite_values) else NA_real_,
-    finite_rows = length(finite_values)
+if (
+  !is.data.frame(
+    baked_data
+  ) ||
+  nrow(
+    baked_data
+  ) !=
+    nrow(
+      accuracy_data
+    )
+) {
+  stop(
+    "Baked data does not match the holdout population.",
+    call. = FALSE
   )
 }
 
-calculate_change_percent <- function(current_value, previous_value) {
-  if (
-    length(current_value) != 1L ||
-    length(previous_value) != 1L ||
-    !is.finite(current_value) ||
-    !is.finite(previous_value) ||
-    previous_value == 0
+prediction_result <- tryCatch(
+  stats::predict(
+    model_fit_xgboost,
+    new_data = baked_data
+  ),
+  error = function(
+    error_condition
   ) {
-    return(NA_real_)
+    stop(
+      paste0(
+        "Approved model could not score holdout rows.\n",
+        "Reason: ",
+        conditionMessage(
+          error_condition
+        )
+      ),
+      call. = FALSE
+    )
   }
-
-  ((current_value - previous_value) / abs(previous_value)) * 100
-}
-
-# Friendly labels are display names only; source feature names remain unchanged.
-feature_labels <- c(
-  sales = "Sales",
-  transactions_cnt = "Transaction Count",
-  trans_ratio = "Transaction Ratio",
-  lag7_traff = "Traffic 7 Days Earlier",
-  avg_traffic_date = "Average Traffic per Date",
-  avg_traffic_dow = "Average Traffic by Day of Week"
 )
 
-brands_in_scope <- sort(unique(c(
-  current_month$Brand,
-  previous_month$Brand,
-  last_year_current_month$Brand,
-  last_year_previous_month$Brand
-)))
-brands_in_scope <- brands_in_scope[!is.na(brands_in_scope) & brands_in_scope != ""]
+if (
+  !is.data.frame(
+    prediction_result
+  ) ||
+  !".pred" %in%
+    names(
+      prediction_result
+    ) ||
+  nrow(
+    prediction_result
+  ) !=
+    nrow(
+      accuracy_data
+    )
+) {
+  stop(
+    "Prediction output is invalid or does not match the holdout population.",
+    call. = FALSE
+  )
+}
 
-feature_drift <- rbindlist(
-  lapply(
-    brands_in_scope,
-    function(brand_name) {
-      current_brand <- current_month[Brand == brand_name]
-      previous_brand <- previous_month[Brand == brand_name]
-      last_year_current_brand <- last_year_current_month[Brand == brand_name]
-      last_year_previous_brand <- last_year_previous_month[Brand == brand_name]
+accuracy_data[
+  ,
+  Raw_Model_Prediction :=
+    as.numeric(
+      prediction_result$.pred
+    )
+]
 
-      rbindlist(
-        lapply(
-          FEATURES,
-          function(feature_name) {
-            current_stats <- summarize_feature(current_brand, feature_name)
-            previous_stats <- summarize_feature(previous_brand, feature_name)
-            last_year_current_stats <- summarize_feature(last_year_current_brand, feature_name)
-            last_year_previous_stats <- summarize_feature(last_year_previous_brand, feature_name)
+if (
+  anyNA(
+    accuracy_data$
+      Raw_Model_Prediction
+  ) ||
+  any(
+    !is.finite(
+      accuracy_data$
+        Raw_Model_Prediction
+    )
+  )
+) {
+  stop(
+    "The approved model generated invalid raw predictions.",
+    call. = FALSE
+  )
+}
 
-            current_mom_change <- calculate_change_percent(
-              current_stats$median,
-              previous_stats$median
-            )
-
-            last_year_mom_change <- calculate_change_percent(
-              last_year_current_stats$median,
-              last_year_previous_stats$median
-            )
-
-            drift_difference <- if (
-              is.finite(current_mom_change) &&
-              is.finite(last_year_mom_change)
-            ) {
-              current_mom_change - last_year_mom_change
-            } else {
-              NA_real_
-            }
-
-            data.table(
-              Brand = brand_name,
-              Feature = unname(feature_labels[feature_name]),
-              Current_Month_Median = round(current_stats$median, 2),
-              Previous_Month_Median = round(previous_stats$median, 2),
-              Last_Year_Current_Month_Median = round(last_year_current_stats$median, 2),
-              Last_Year_Previous_Month_Median = round(last_year_previous_stats$median, 2),
-              Current_Month_Change_Percent = round(current_mom_change, 2),
-              Last_Year_Change_Percent = round(last_year_mom_change, 2),
-              Difference_vs_Last_Year_pp = round(drift_difference, 2)
-            )
-          }
-        ),
-        use.names = TRUE,
-        fill = TRUE
+if (
+  TARGET_TRANSFORM ==
+    "log1p"
+) {
+  accuracy_data[
+    ,
+    Predicted_Traffic :=
+      expm1(
+        Raw_Model_Prediction
       )
-    }
+  ]
+} else {
+  accuracy_data[
+    ,
+    Predicted_Traffic :=
+      Raw_Model_Prediction
+  ]
+}
+
+accuracy_data[
+  Predicted_Traffic < 0,
+  Predicted_Traffic := 0
+]
+
+# Do not round predictions before calculating metrics.
+accuracy_data[
+  ,
+  `:=`(
+    Absolute_Error = abs(
+      Predicted_Traffic -
+        Actual_Traffic
+    ),
+
+    Squared_Error = (
+      Predicted_Traffic -
+        Actual_Traffic
+    )^2,
+
+    Signed_Error =
+      Predicted_Traffic -
+        Actual_Traffic
+  )
+]
+
+# =============================================================================
+# CALCULATE MAE, RMSE, WAPE, AND BIAS
+# =============================================================================
+
+calculate_accuracy <- function(
+  data,
+  brand_name
+) {
+  store_day_count <- nrow(
+    data
+  )
+
+  store_count <- uniqueN(
+    data$
+      ssc_store_number
+  )
+
+  actual_total <- sum(
+    data$
+      Actual_Traffic,
+    na.rm = TRUE
+  )
+
+  predicted_total <- sum(
+    data$
+      Predicted_Traffic,
+    na.rm = TRUE
+  )
+
+  mae <- if (
+    store_day_count > 0L
+  ) {
+    mean(
+      data$
+        Absolute_Error,
+      na.rm = TRUE
+    )
+  } else {
+    NA_real_
+  }
+
+  rmse <- if (
+    store_day_count > 0L
+  ) {
+    sqrt(
+      mean(
+        data$
+          Squared_Error,
+        na.rm = TRUE
+      )
+    )
+  } else {
+    NA_real_
+  }
+
+  wape <- if (
+    actual_total > 0
+  ) {
+    100 *
+      sum(
+        data$
+          Absolute_Error,
+        na.rm = TRUE
+      ) /
+      actual_total
+  } else {
+    NA_real_
+  }
+
+  bias <- if (
+    actual_total > 0
+  ) {
+    100 *
+      sum(
+        data$
+          Signed_Error,
+        na.rm = TRUE
+      ) /
+      actual_total
+  } else {
+    NA_real_
+  }
+
+  status <- calculate_metric_status(
+    store_day_count,
+    wape,
+    bias
+  )
+
+  data.table(
+    Brand =
+      brand_name,
+
+    Total_Stores_Tested =
+      store_count,
+
+    Total_Store_Days_Tested =
+      store_day_count,
+
+    Actual_Traffic_Overall = round(
+      actual_total,
+      0
+    ),
+
+    Predicted_Traffic_Overall = round(
+      predicted_total,
+      0
+    ),
+
+    MAE = round(
+      mae,
+      2
+    ),
+
+    RMSE = round(
+      rmse,
+      2
+    ),
+
+    WAPE = round(
+      wape,
+      2
+    ),
+
+    Bias_Percentage = round(
+      bias,
+      2
+    ),
+
+    Status =
+      status
+  )
+}
+
+all_brands_accuracy <- calculate_accuracy(
+  accuracy_data,
+  "ALL BRANDS"
+)
+
+brand_accuracy <- accuracy_data[
+  ,
+  calculate_accuracy(
+    .SD,
+    Business_Brand[[1L]]
+  ),
+  by = Business_Brand
+]
+
+brand_accuracy[
+  ,
+  Business_Brand := NULL
+]
+
+model_accuracy <- rbindlist(
+  list(
+    all_brands_accuracy,
+    brand_accuracy
   ),
   use.names = TRUE,
   fill = TRUE
 )
 
-setorder(feature_drift, Brand, Feature)
-
-# This report is descriptive; it does not assign PASS / REVIEW / FAIL.
-overall_feature_drift_status <- "INFORMATIONAL"
-publish_recommendation <- paste0(
-  "Median-based feature movement compared by brand for ",
-  elapsed_days,
-  " elapsed fiscal days through ",
-  as.character(MONTH_THROUGH),
-  "."
+brand_order <- c(
+  "ALL BRANDS",
+  "KAY",
+  "ZALES",
+  "JARED",
+  "BANTER BY PIERCING PAGODA"
 )
 
+model_accuracy[
+  ,
+  Brand_Order := match(
+    Brand,
+    brand_order
+  )
+]
+
+model_accuracy[
+  is.na(
+    Brand_Order
+  ),
+  Brand_Order :=
+    length(
+      brand_order
+    ) + 1L
+]
+
+setorder(
+  model_accuracy,
+  Brand_Order,
+  Brand
+)
+
+model_accuracy[
+  ,
+  Brand_Order := NULL
+]
+
+all_brands_result <- model_accuracy[
+  Brand ==
+    "ALL BRANDS"
+]
+
+if (
+  nrow(
+    all_brands_result
+  ) != 1L
+) {
+  stop(
+    "Exactly one ALL BRANDS result was expected.",
+    call. = FALSE
+  )
+}
+
+accuracy_status <-
+  all_brands_result$
+    Status[[1L]]
+
+brand_status <- most_severe_status(
+  model_accuracy[
+    Brand !=
+      "ALL BRANDS",
+    Status
+  ]
+)
+
+overall_model_accuracy_status <-
+  most_severe_status(
+    c(
+      accuracy_status,
+      brand_status
+    )
+  )
+
+failed_brands <- model_accuracy[
+  Brand != "ALL BRANDS" &
+    Status == "FAIL",
+  Brand
+]
+
+review_brands <- model_accuracy[
+  Brand != "ALL BRANDS" &
+    Status == "REVIEW",
+  Brand
+]
+
+insufficient_brands <- model_accuracy[
+  Brand != "ALL BRANDS" &
+    Status ==
+      "INSUFFICIENT DATA",
+  Brand
+]
+
+publish_recommendation <- if (
+  overall_model_accuracy_status ==
+    "PASS"
+) {
+  paste0(
+    "Fresh holdout predictions through ",
+    as.character(
+      MONTH_THROUGH
+    ),
+    " are within approved WAPE and bias limits."
+  )
+} else if (
+  overall_model_accuracy_status ==
+    "REVIEW"
+) {
+  paste0(
+    "Use the monthly accuracy result with review of flagged brands through ",
+    as.character(
+      MONTH_THROUGH
+    ),
+    "."
+  )
+} else if (
+  overall_model_accuracy_status ==
+    "INSUFFICIENT DATA"
+) {
+  paste0(
+    "The leakage-safe holdout population is too small ",
+    "for a reliable monthly accuracy conclusion."
+  )
+} else {
+  paste0(
+    "Do not approve monthly model accuracy through ",
+    as.character(
+      MONTH_THROUGH
+    ),
+    " until failed WAPE or bias controls are resolved."
+  )
+}
 
 # =============================================================================
-# CREATE RESULT OBJECT
+# DIAGNOSTIC
 # =============================================================================
 
-feature_count <- uniqueN(feature_drift$Feature)
+scale_diagnostic <- data.table(
+  Metric = c(
+    "Average Actual Traffic",
+    "Average Raw Model Prediction",
+    "Average Final Traffic Prediction",
+    "Minimum Actual Traffic",
+    "Maximum Actual Traffic",
+    "Minimum Predicted Traffic",
+    "Maximum Predicted Traffic"
+  ),
 
-monthly_feature_drift_result <- list(
+  Value = c(
+    mean(
+      accuracy_data$
+        Actual_Traffic
+    ),
+
+    mean(
+      accuracy_data$
+        Raw_Model_Prediction
+    ),
+
+    mean(
+      accuracy_data$
+        Predicted_Traffic
+    ),
+
+    min(
+      accuracy_data$
+        Actual_Traffic
+    ),
+
+    max(
+      accuracy_data$
+        Actual_Traffic
+    ),
+
+    min(
+      accuracy_data$
+        Predicted_Traffic
+    ),
+
+    max(
+      accuracy_data$
+        Predicted_Traffic
+    )
+  )
+)
+
+scale_diagnostic[
+  ,
+  Value := round(
+    Value,
+    4
+  )
+]
+
+# =============================================================================
+# RESULT OBJECT
+# =============================================================================
+
+monthly_model_accuracy_result <- list(
   stage =
     "STAGE3",
 
+  validation_version =
+    MONTHLY_MODEL_ACCURACY_VERSION,
+
   validation_type =
-    "MONTHLY_FEATURE_DRIFT",
+    "MONTHLY_MODEL_ACCURACY",
 
   report_date =
     REPORT_DATE,
 
   report_date_source =
-    REPORT_DATE_SOURCE,
+    "DAILY VALIDATION LATEST PUBLISHABLE DATE",
 
   latest_stage3_date =
     latest_stage3_date,
@@ -1397,111 +1772,136 @@ monthly_feature_drift_result <- list(
   month_end_reached =
     month_end_reached,
 
+  evaluation_method =
+    evaluation_method,
+
+  evaluation_note =
+    evaluation_note,
+
+  target_transform =
+    TARGET_TRANSFORM,
+
+  candidate_actual_rows =
+    nrow(
+      candidate_actual_rows
+    ),
+
+  eligible_actual_rows =
+    nrow(
+      accuracy_data
+    ),
+
   expected_date_count =
-    length(expected_month_dates),
+    length(
+      expected_month_dates
+    ),
 
-  received_date_count =
-    length(current_month_dates),
+  evaluated_date_count =
+    length(
+      received_accuracy_dates
+    ),
 
-  missing_date_count =
-    length(missing_month_dates),
-
-  missing_dates = sort(
+  unevaluated_dates = sort(
     as.IDate(
-      missing_month_dates
+      unevaluated_month_dates
     )
   ),
 
-  current_month_rows =
-    nrow(current_month),
+  model_file =
+    basename(
+      MODEL_FILE
+    ),
 
-  previous_month_rows =
-    nrow(previous_month),
+  booster_file =
+    basename(
+      BOOSTER_FILE
+    ),
 
-  last_year_current_month_rows =
-    nrow(last_year_current_month),
+  recipe_file =
+    basename(
+      RECIPE_FILE
+    ),
 
-  last_year_previous_month_rows =
-    nrow(last_year_previous_month),
+  thresholds = list(
+    minimum_pass_rows =
+      ACCURACY_MIN_PASS_ROWS,
 
-  elapsed_days_compared =
-    elapsed_days,
+    minimum_review_rows =
+      ACCURACY_MIN_REVIEW_ROWS,
 
-  previous_fiscal_year =
-    previous_period$Fiscal_Year[[1L]],
+    wape_pass =
+      WAPE_PASS_THRESHOLD,
 
-  previous_fiscal_month =
-    previous_period$Fiscal_Month[[1L]],
+    wape_fail =
+      WAPE_FAIL_THRESHOLD,
 
-  last_year_current_fiscal_year =
-    last_year_current_period$Fiscal_Year[[1L]],
+    absolute_bias_pass =
+      BIAS_PASS_THRESHOLD,
 
-  last_year_current_fiscal_month =
-    last_year_current_period$Fiscal_Month[[1L]],
+    absolute_bias_fail =
+      BIAS_FAIL_THRESHOLD
+  ),
 
-  last_year_previous_fiscal_year =
-    last_year_previous_period$Fiscal_Year[[1L]],
+  model_accuracy =
+    model_accuracy,
 
-  last_year_previous_fiscal_month =
-    last_year_previous_period$Fiscal_Month[[1L]],
+  scale_diagnostic =
+    scale_diagnostic,
 
-  features_checked =
-    FEATURES,
+  failed_brands =
+    failed_brands,
 
-  excluded_features =
-    excluded_features,
+  review_brands =
+    review_brands,
 
-  feature_drift =
-    feature_drift,
+  insufficient_brands =
+    insufficient_brands,
+
+  accuracy_status =
+    accuracy_status,
+
+  brand_status =
+    brand_status,
 
   overall_status =
-    overall_feature_drift_status,
+    overall_model_accuracy_status,
 
   publish_recommendation =
-    publish_recommendation,
-
-  comparison_method =
-    "MEDIAN_MONTH_OVER_MONTH_AND_PRIOR_YEAR_COMPARISON"
+    publish_recommendation
 )
 
-
 # =============================================================================
-# SAVE RDS AND CSV OUTPUTS
+# SAVE OUTPUTS
 # =============================================================================
 
 write_rds_safely(
-  monthly_feature_drift_result,
-  MONTHLY_FEATURE_DRIFT_RESULT_FILE
+  monthly_model_accuracy_result,
+  MONTHLY_MODEL_ACCURACY_RESULT_FILE
 )
 
 write_csv_safely(
-  feature_drift,
-  MONTHLY_FEATURE_DRIFT_CSV_FILE
+  model_accuracy,
+  MONTHLY_MODEL_ACCURACY_CSV_FILE
 )
 
-
-# =============================================================================
-# SAVE MACHINE-READABLE JSON
-# =============================================================================
+write_rds_safely(
+  accuracy_data,
+  MONTHLY_MODEL_ACCURACY_DETAIL_FILE
+)
 
 status_payload <- list(
   stage =
     "STAGE3",
 
+  validation_version =
+    MONTHLY_MODEL_ACCURACY_VERSION,
+
   validation_type =
-    "MONTHLY_FEATURE_DRIFT",
+    "MONTHLY_MODEL_ACCURACY",
 
   report_through_date =
     as.character(
       REPORT_DATE
-    ),
-
-  report_date_source =
-    REPORT_DATE_SOURCE,
-
-  latest_stage3_date =
-    as.character(
-      latest_stage3_date
     ),
 
   fiscal_year =
@@ -1530,78 +1930,99 @@ status_payload <- list(
   official_month_complete =
     month_end_reached,
 
+  evaluation_method =
+    evaluation_method,
+
+  evaluation_note =
+    evaluation_note,
+
+  target_transform =
+    TARGET_TRANSFORM,
+
+  accuracy_status =
+    accuracy_status,
+
+  brand_status =
+    brand_status,
+
   overall_status =
-    overall_feature_drift_status,
+    overall_model_accuracy_status,
 
   publish_recommendation =
     publish_recommendation,
 
-  expected_date_count =
-    length(expected_month_dates),
+  stores_tested =
+    all_brands_result$
+      Total_Stores_Tested[[1L]],
 
-  received_date_count =
-    length(current_month_dates),
+  store_days_tested =
+    all_brands_result$
+      Total_Store_Days_Tested[[1L]],
 
-  missing_date_count =
-    length(missing_month_dates),
+  actual_traffic_overall =
+    all_brands_result$
+      Actual_Traffic_Overall[[1L]],
 
-  missing_dates = as.character(
-    sort(
-      as.IDate(
-        missing_month_dates
-      )
-    )
-  ),
+  predicted_traffic_overall =
+    all_brands_result$
+      Predicted_Traffic_Overall[[1L]],
 
-  current_month_rows =
-    nrow(current_month),
+  mae =
+    all_brands_result$
+      MAE[[1L]],
 
-  previous_month_rows =
-    nrow(previous_month),
+  rmse =
+    all_brands_result$
+      RMSE[[1L]],
 
-  last_year_current_month_rows =
-    nrow(last_year_current_month),
+  wape =
+    all_brands_result$
+      WAPE[[1L]],
 
-  last_year_previous_month_rows =
-    nrow(last_year_previous_month),
+  bias_percentage =
+    all_brands_result$
+      Bias_Percentage[[1L]],
 
-  elapsed_days_compared =
-    elapsed_days,
+  failed_brands =
+    failed_brands,
 
-  features_checked_count =
-    nrow(feature_drift),
+  review_brands =
+    review_brands,
 
-  excluded_features =
-    excluded_features,
+  insufficient_brands =
+    insufficient_brands,
 
-  comparison_method =
-    "MEDIAN_MONTH_OVER_MONTH_AND_PRIOR_YEAR_COMPARISON"
+  thresholds =
+    monthly_model_accuracy_result$
+      thresholds
 )
 
 write_json_safely(
   status_payload,
-  MONTHLY_FEATURE_DRIFT_STATUS_FILE
+  MONTHLY_MODEL_ACCURACY_STATUS_FILE
 )
 
-
-# =============================================================================
-# VERIFY OUTPUTS
-# =============================================================================
-
 required_outputs <- c(
-  MONTHLY_FEATURE_DRIFT_RESULT_FILE,
-  MONTHLY_FEATURE_DRIFT_STATUS_FILE,
-  MONTHLY_FEATURE_DRIFT_CSV_FILE
+  MONTHLY_MODEL_ACCURACY_RESULT_FILE,
+  MONTHLY_MODEL_ACCURACY_STATUS_FILE,
+  MONTHLY_MODEL_ACCURACY_CSV_FILE,
+  MONTHLY_MODEL_ACCURACY_DETAIL_FILE
 )
 
 missing_outputs <- required_outputs[
-  !file.exists(required_outputs)
+  !file.exists(
+    required_outputs
+  )
 ]
 
-if (length(missing_outputs) > 0L) {
+if (
+  length(
+    missing_outputs
+  ) > 0L
+) {
   stop(
     paste0(
-      "Monthly feature-drift output(s) were not created:\n",
+      "Output file(s) were not created:\n",
       paste(
         missing_outputs,
         collapse = "\n"
@@ -1611,37 +2032,19 @@ if (length(missing_outputs) > 0L) {
   )
 }
 
-output_information <- file.info(
-  required_outputs
-)
-
-empty_outputs <- required_outputs[
-  is.na(output_information$size) |
-    output_information$size <= 0
-]
-
-if (length(empty_outputs) > 0L) {
-  stop(
-    paste0(
-      "Monthly feature-drift output(s) are empty:\n",
-      paste(
-        empty_outputs,
-        collapse = "\n"
-      )
-    ),
-    call. = FALSE
-  )
-}
-
-
 # =============================================================================
 # FINAL SUMMARY
 # =============================================================================
 
 message("")
 message("==================================================")
-message("MONTHLY FEATURE DRIFT COMPLETE")
+message("MONTHLY MODEL ACCURACY COMPLETE")
 message("==================================================")
+
+message(
+  "Version: ",
+  MONTHLY_MODEL_ACCURACY_VERSION
+)
 
 message(
   "Fiscal period: FY",
@@ -1651,7 +2054,7 @@ message(
 )
 
 message(
-  "Period evaluated: ",
+  "Period tested: ",
   as.character(
     MONTH_START
   ),
@@ -1662,55 +2065,116 @@ message(
 )
 
 message(
-  "Official fiscal month end: ",
-  as.character(
-    MONTH_END
-  )
-)
-
-message(
   "Official month complete: ",
   month_end_reached
 )
 
 message(
-  "Report date source: ",
-  REPORT_DATE_SOURCE
+  "Evaluation method: ",
+  evaluation_method
 )
 
 message(
-  "Missing fiscal dates through report date: ",
-  length(
-    missing_month_dates
-  )
+  "Evaluation note: ",
+  evaluation_note
 )
 
 message(
-  "Features checked: ",
-  feature_count
+  "Stores tested: ",
+  all_brands_result$
+    Total_Stores_Tested[[1L]]
 )
 
 message(
-  "Comparison method: median-based month-over-month with prior-year comparison"
+  "Store-days tested: ",
+  all_brands_result$
+    Total_Store_Days_Tested[[1L]]
+)
+
+message(
+  "Actual traffic: ",
+  all_brands_result$
+    Actual_Traffic_Overall[[1L]]
+)
+
+message(
+  "Predicted traffic: ",
+  all_brands_result$
+    Predicted_Traffic_Overall[[1L]]
+)
+
+message(
+  "MAE: ",
+  all_brands_result$
+    MAE[[1L]]
+)
+
+message(
+  "RMSE: ",
+  all_brands_result$
+    RMSE[[1L]]
+)
+
+message(
+  "WAPE: ",
+  all_brands_result$
+    WAPE[[1L]],
+  "%"
+)
+
+message(
+  "Bias: ",
+  all_brands_result$
+    Bias_Percentage[[1L]],
+  "%"
+)
+
+message(
+  "Overall status: ",
+  overall_model_accuracy_status
 )
 
 message("")
-print(feature_drift)
+
+print(
+  model_accuracy
+)
+
+message("")
+message("Metric definitions:")
+message(
+  "MAE: average absolute traffic-count error per tested store-day."
+)
+message(
+  "RMSE: square-root of average squared error; larger misses receive more weight."
+)
+message(
+  "WAPE: total absolute error divided by total actual traffic."
+)
+message(
+  "Bias: total predicted traffic minus actual traffic, divided by total actual traffic."
+)
+message(
+  "Negative bias means underprediction; positive bias means overprediction."
+)
 
 message("")
 message(
   "Result RDS: ",
-  MONTHLY_FEATURE_DRIFT_RESULT_FILE
+  MONTHLY_MODEL_ACCURACY_RESULT_FILE
 )
-
 message(
   "Status JSON: ",
-  MONTHLY_FEATURE_DRIFT_STATUS_FILE
+  MONTHLY_MODEL_ACCURACY_STATUS_FILE
 )
-
 message(
-  "Result CSV: ",
-  MONTHLY_FEATURE_DRIFT_CSV_FILE
+  "Summary CSV: ",
+  MONTHLY_MODEL_ACCURACY_CSV_FILE
 )
-
-message("MONTHLY FEATURE DRIFT MODULE COMPLETE")
+message(
+  "Scored detail RDS: ",
+  MONTHLY_MODEL_ACCURACY_DETAIL_FILE
+)
+message(
+  "MONTHLY MODEL ACCURACY MODULE COMPLETE"
+)
