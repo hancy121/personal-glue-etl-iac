@@ -1,6 +1,6 @@
 # =============================================================================
-# MODULE 07
-# LOAD MISSING-DAYS RDS MODEL AND PREPARED RECIPE
+# MODULE 08
+# MISSING-DAYS RDS MODEL PREDICTION
 # =============================================================================
 
 source(
@@ -8,17 +8,13 @@ source(
   local = TRUE
 )
 
-message("MODULE 07 STARTED")
-message("Stage 1 model RDS: ", stage1_model_rds)
-message("Stage 1 prepared recipe: ", stage1_recipe_rds)
-message("Stage 1 model S3 URI: ", stage1_model_s3_uri)
-message("Stage 1 recipe S3 URI: ", stage1_recipe_s3_uri)
+message("MODULE 08 STARTED")
 message("RDS directory: ", rds_dir)
-message("Model loading mode: direct parsnip model_fit RDS; no UBJ restoration")
+message("Stage 3 output file: ", stage3_output_file)
 
 
 # =============================================================================
-# HELPER FUNCTIONS
+# FILE HELPERS
 # =============================================================================
 
 validate_file <- function(
@@ -27,8 +23,8 @@ validate_file <- function(
 ) {
   if (
     length(file_path) != 1L ||
-    is.na(file_path) ||
-    !nzchar(file_path)
+      is.na(file_path) ||
+      !nzchar(file_path)
   ) {
     stop(
       paste0(
@@ -56,7 +52,7 @@ validate_file <- function(
 
   if (
     is.na(file_information$size) ||
-    file_information$size <= 0
+      file_information$size <= 0
   ) {
     stop(
       paste0(
@@ -110,26 +106,26 @@ write_rds_safely <- function(
     showWarnings = FALSE
   )
 
-  temporary_output_path <- paste0(
+  temporary_path <- paste0(
     output_path,
     ".tmp"
   )
 
-  if (file.exists(temporary_output_path)) {
+  if (file.exists(temporary_path)) {
     unlink(
-      temporary_output_path,
+      temporary_path,
       force = TRUE
     )
   }
 
   saveRDS(
     object,
-    temporary_output_path,
+    temporary_path,
     compress = TRUE
   )
 
   validate_file(
-    temporary_output_path,
+    temporary_path,
     "Temporary RDS output"
   )
 
@@ -141,14 +137,14 @@ write_rds_safely <- function(
   }
 
   rename_successful <- file.rename(
-    temporary_output_path,
+    temporary_path,
     output_path
   )
 
   if (!rename_successful) {
-    if (file.exists(temporary_output_path)) {
+    if (file.exists(temporary_path)) {
       unlink(
-        temporary_output_path,
+        temporary_path,
         force = TRUE
       )
     }
@@ -171,94 +167,124 @@ write_rds_safely <- function(
 }
 
 
-# =============================================================================
-# VALIDATE CONFIGURATION
-# =============================================================================
-
-required_path_variables <- c(
-  "stage1_model_rds",
-  "stage1_recipe_rds",
-  "rds_dir"
-)
-
-missing_path_variables <- required_path_variables[
-  !vapply(
-    required_path_variables,
-    exists,
-    logical(1),
-    inherits = TRUE
+write_csv_safely <- function(
+  object,
+  output_path
+) {
+  dir.create(
+    dirname(output_path),
+    recursive = TRUE,
+    showWarnings = FALSE
   )
-]
 
-if (length(missing_path_variables) > 0L) {
-  stop(
-    paste0(
-      "Required configuration variable(s) are missing: ",
-      paste(
-        missing_path_variables,
-        collapse = ", "
+  temporary_path <- paste0(
+    output_path,
+    ".tmp"
+  )
+
+  if (file.exists(temporary_path)) {
+    unlink(
+      temporary_path,
+      force = TRUE
+    )
+  }
+
+  utils::write.csv(
+    object,
+    temporary_path,
+    row.names = FALSE
+  )
+
+  validate_file(
+    temporary_path,
+    "Temporary CSV output"
+  )
+
+  if (file.exists(output_path)) {
+    unlink(
+      output_path,
+      force = TRUE
+    )
+  }
+
+  rename_successful <- file.rename(
+    temporary_path,
+    output_path
+  )
+
+  if (!rename_successful) {
+    if (file.exists(temporary_path)) {
+      unlink(
+        temporary_path,
+        force = TRUE
       )
-    ),
-    call. = FALSE
+    }
+
+    stop(
+      paste0(
+        "Failed to create final CSV output:\n",
+        output_path
+      ),
+      call. = FALSE
+    )
+  }
+
+  validate_file(
+    output_path,
+    "Final CSV output"
   )
+
+  invisible(output_path)
 }
 
-configured_paths <- list(
-  stage1_model_rds = stage1_model_rds,
-  stage1_recipe_rds = stage1_recipe_rds,
-  rds_dir = rds_dir
-)
-
-invalid_path_variables <- names(configured_paths)[
-  !vapply(
-    configured_paths,
-    function(path_value) {
-      is.character(path_value) &&
-        length(path_value) == 1L &&
-        !is.na(path_value) &&
-        nzchar(path_value)
-    },
-    logical(1)
-  )
-]
-
-if (length(invalid_path_variables) > 0L) {
-  stop(
-    paste0(
-      "Invalid configuration path(s): ",
-      paste(
-        invalid_path_variables,
-        collapse = ", "
-      )
-    ),
-    call. = FALSE
-  )
-}
-
 
 # =============================================================================
-# REQUIRED INPUT FILES
+# INPUT FILES
 # =============================================================================
 
-required_artifact_files <- c(
-  model_wrapper = stage1_model_rds,
-  prepared_recipe = stage1_recipe_rds,
-  missing_scoring_data = file.path(
-    rds_dir,
-    "traff_tbl_missing.rds"
-  )
+traff_tbl_missing_file <- file.path(
+  rds_dir,
+  "traff_tbl_missing.rds"
 )
 
-missing_artifact_files <- required_artifact_files[
-  !file.exists(required_artifact_files)
+traff_tbl_complete_file <- file.path(
+  rds_dir,
+  "traff_tbl_complete.rds"
+)
+
+traff_tbl_zero_trans_file <- file.path(
+  rds_dir,
+  "traff_tbl_zero_trans.rds"
+)
+
+model_rds_file <- file.path(
+  rds_dir,
+  "model_fit_xgboost.rds"
+)
+
+prepared_recipe_file <- file.path(
+  rds_dir,
+  "traffic_recipe_prep_missing.rds"
+)
+
+required_module_08_files <- c(
+  missing_rows = traff_tbl_missing_file,
+  complete_rows = traff_tbl_complete_file,
+  zero_rows = traff_tbl_zero_trans_file,
+  model_rds = model_rds_file,
+  prepared_recipe = prepared_recipe_file
+)
+
+missing_module_08_files <- required_module_08_files[
+  !file.exists(required_module_08_files)
 ]
 
-if (length(missing_artifact_files) > 0L) {
+if (length(missing_module_08_files) > 0L) {
   stop(
     paste0(
-      "Required Module 07 artifact file(s) were not found:\n",
+      "Required Module 08 input file(s) are missing:\n",
       paste(
-        missing_artifact_files,
+        missing_module_08_files,
         collapse = "\n"
       )
     ),
@@ -266,45 +292,86 @@ if (length(missing_artifact_files) > 0L) {
   )
 }
 
-artifact_file_information <- file.info(
-  required_artifact_files
+
+# =============================================================================
+# LOAD SCORING POPULATIONS
+# =============================================================================
+
+traff_tbl_missing <- read_required_rds(
+  traff_tbl_missing_file,
+  "Missing-day scoring population"
 )
 
-empty_artifact_files <- required_artifact_files[
-  is.na(artifact_file_information$size) |
-    artifact_file_information$size <= 0
-]
+traff_tbl_complete <- read_required_rds(
+  traff_tbl_complete_file,
+  "Complete-day population"
+)
 
-if (length(empty_artifact_files) > 0L) {
+traff_tbl_zero_trans <- read_required_rds(
+  traff_tbl_zero_trans_file,
+  "Zero-transaction population"
+)
+
+if (!is.data.frame(traff_tbl_missing)) {
   stop(
-    paste0(
-      "Required Module 07 artifact file(s) are empty:\n",
-      paste(
-        empty_artifact_files,
-        collapse = "\n"
-      )
-    ),
+    "traff_tbl_missing is not a data frame.",
     call. = FALSE
   )
 }
 
+if (!is.data.frame(traff_tbl_complete)) {
+  stop(
+    "traff_tbl_complete is not a data frame.",
+    call. = FALSE
+  )
+}
+
+if (!is.data.frame(traff_tbl_zero_trans)) {
+  stop(
+    "traff_tbl_zero_trans is not a data frame.",
+    call. = FALSE
+  )
+}
+
+message(
+  "Missing-day rows: ",
+  format(
+    nrow(traff_tbl_missing),
+    big.mark = ","
+  )
+)
+
+message(
+  "Complete-day rows: ",
+  format(
+    nrow(traff_tbl_complete),
+    big.mark = ","
+  )
+)
+
+message(
+  "Zero-transaction rows: ",
+  format(
+    nrow(traff_tbl_zero_trans),
+    big.mark = ","
+  )
+)
+
 
 # =============================================================================
-# LOAD STAGE 1 RDS MODEL DIRECTLY
+# LOAD RDS MODEL DIRECTLY
 # =============================================================================
 
 model_fit_xgboost <- read_required_rds(
-  required_artifact_files[["model_wrapper"]],
-  "Stage 1 model RDS"
+  model_rds_file,
+  "Stage 1 RDS model"
 )
 
 if (!inherits(model_fit_xgboost, "model_fit")) {
   stop(
     paste0(
       "The Stage 1 RDS is not a valid model_fit object.\n",
-      "Artifact: ",
-      stage1_model_rds,
-      "\nActual class: ",
+      "Actual class: ",
       paste(
         class(model_fit_xgboost),
         collapse = ", "
@@ -332,13 +399,8 @@ if (
 ) {
   stop(
     paste0(
-      "The Stage 1 RDS contains an invalid XGBoost booster.\n",
-      "Model wrapper class: ",
-      paste(
-        class(model_fit_xgboost),
-        collapse = ", "
-      ),
-      "\nInternal booster class: ",
+      "The Stage 1 RDS does not contain a valid XGBoost booster.\n",
+      "Internal class: ",
       paste(
         class(model_fit_xgboost$fit),
         collapse = ", "
@@ -348,7 +410,7 @@ if (
   )
 }
 
-message("Stage 1 RDS model loaded successfully")
+message("Stage 1 model loaded directly from RDS")
 
 message(
   "Model wrapper class: ",
@@ -368,24 +430,22 @@ message(
 
 
 # =============================================================================
-# LOAD STAGE 1 RECIPE
+# LOAD STAGE 1 PREPARED RECIPE
 #
-# Do not use recipe$trained as an acceptance test.
-# Successful bake() is the functional recipe validation.
+# Do not test recipe$trained. That field is not reliable across
+# recipes package versions. Successful bake() is the functional test.
 # =============================================================================
 
 traffic_recipe_prep_missing <- read_required_rds(
-  required_artifact_files[["prepared_recipe"]],
+  prepared_recipe_file,
   "Stage 1 prepared recipe"
 )
 
 if (!inherits(traffic_recipe_prep_missing, "recipe")) {
   stop(
     paste0(
-      "The Stage 1 recipe is not a recipe object.\n",
-      "Artifact: ",
-      stage1_recipe_rds,
-      "\nActual class: ",
+      "The prepared recipe artifact is invalid.\n",
+      "Actual class: ",
       paste(
         class(traffic_recipe_prep_missing),
         collapse = ", "
@@ -396,39 +456,8 @@ if (!inherits(traffic_recipe_prep_missing, "recipe")) {
 }
 
 message(
-  "Stage 1 recipe object loaded successfully"
-)
-
-
-# =============================================================================
-# LOAD MISSING-DAY SCORING POPULATION
-# =============================================================================
-
-traff_tbl_missing <- read_required_rds(
-  required_artifact_files[["missing_scoring_data"]],
-  "Missing-day scoring population"
-)
-
-if (!is.data.frame(traff_tbl_missing)) {
-  stop(
-    "traff_tbl_missing.rds does not contain a data frame.",
-    call. = FALSE
-  )
-}
-
-if (nrow(traff_tbl_missing) == 0L) {
-  stop(
-    "The missing-day scoring population contains no rows.",
-    call. = FALSE
-  )
-}
-
-message(
-  "Missing-day scoring rows: ",
-  format(
-    nrow(traff_tbl_missing),
-    big.mark = ","
-  )
+  "Stage 1 recipe object loaded successfully. ",
+  "The recipe will be validated by bake()."
 )
 
 
@@ -449,7 +478,8 @@ if (
 ) {
   recipe_input_variables <- unique(
     as.character(
-      traffic_recipe_prep_missing$var_info$variable
+      traffic_recipe_prep_missing$
+        var_info$variable
     )
   )
 
@@ -461,234 +491,391 @@ if (
 
 
 # =============================================================================
-# CREATE TEST POPULATION
+# SCORE MISSING DAYS
 # =============================================================================
-
-test_row_count <- min(
-  5L,
-  nrow(traff_tbl_missing)
-)
-
-test_scoring_data <- traff_tbl_missing[
-  seq_len(test_row_count),
-  ,
-  drop = FALSE
-]
 
 x_compatibility_applied <- FALSE
+recipe_bake_passed <- FALSE
+direct_rds_prediction_passed <- FALSE
 
-if (
-  "x" %in% recipe_input_variables &&
-    !"x" %in% names(test_scoring_data)
-) {
-  if (!"record" %in% names(test_scoring_data)) {
-    stop(
-      paste0(
-        "The Stage 1 recipe requires predictor x, ",
-        "but Stage 3 data contains neither x nor record."
-      ),
-      call. = FALSE
-    )
-  }
-
-  test_scoring_data <- test_scoring_data %>%
-    dplyr::mutate(
-      x = record
-    )
-
-  x_compatibility_applied <- TRUE
+if (nrow(traff_tbl_missing) == 0L) {
 
   message(
-    "Applied recipe compatibility mapping: x = record"
+    "No missing traffic days require prediction"
   )
-}
 
-
-# =============================================================================
-# FUNCTIONALLY VALIDATE STAGE 1 RECIPE
-# =============================================================================
-
-test_baked_data <- tryCatch(
-  {
-    recipes::bake(
-      traffic_recipe_prep_missing,
-      new_data = test_scoring_data
+  train_prediction_xg_missing <-
+    traff_tbl_missing %>%
+    dplyr::mutate(
+      complete_day_status =
+        character(0)
     )
-  },
-  error = function(error_condition) {
-    stop(
-      paste0(
-        "The Stage 1 recipe could not bake Stage 3 test data.\n",
-        "Reason: ",
-        conditionMessage(error_condition)
-      ),
-      call. = FALSE
-    )
-  }
-)
 
-if (!is.data.frame(test_baked_data)) {
-  test_baked_data <- as.data.frame(
-    test_baked_data
-  )
-}
+} else {
 
-if (nrow(test_baked_data) != test_row_count) {
-  stop(
-    paste0(
-      "The Stage 1 recipe changed the test row count.\n",
-      "Expected: ",
-      test_row_count,
-      "\nActual: ",
-      nrow(test_baked_data)
-    ),
-    call. = FALSE
-  )
-}
+  # ---------------------------------------------------------------------------
+  # CREATE TEMPORARY SCORING COPY
+  #
+  # Never add compatibility columns directly to traff_tbl_missing.
+  # The original schema must be preserved for final row binding.
+  # ---------------------------------------------------------------------------
 
-if (!"traffic_out" %in% names(test_baked_data)) {
-  stop(
-    "The baked test data does not contain traffic_out.",
-    call. = FALSE
-  )
-}
-
-message(
-  "Prepared recipe functional bake test passed",
-  "\nRows tested: ",
-  test_row_count,
-  "\nBaked columns: ",
-  ncol(test_baked_data)
-)
+  traff_tbl_missing_for_scoring <-
+    traff_tbl_missing
 
 
-# =============================================================================
-# TEST DIRECT RDS MODEL PREDICTION
-#
-# No UBJ is loaded or inserted.
-# =============================================================================
+  # ---------------------------------------------------------------------------
+  # X COMPATIBILITY
+  #
+  # The saved recipe can retain temporary predictor x.
+  # Recreate x from record only in the temporary scoring copy.
+  # ---------------------------------------------------------------------------
 
-test_prediction <- tryCatch(
-  {
-    predict(
-      model_fit_xgboost,
-      new_data = test_baked_data
-    )
-  },
-  error = function(error_condition) {
-    stop(
-      paste0(
-        "The Stage 1 RDS model failed direct prediction.\n",
-        "UBJ was not loaded or used.\n",
-        "Reason: ",
-        conditionMessage(error_condition)
-      ),
-      call. = FALSE
-    )
-  }
-)
-
-if (
-  !is.data.frame(test_prediction) ||
-    !".pred" %in% names(test_prediction) ||
-    nrow(test_prediction) != test_row_count ||
-    any(
-      !is.finite(
-        test_prediction$.pred
-      )
-    )
-) {
-  stop(
-    "The Stage 1 RDS model returned invalid test predictions.",
-    call. = FALSE
-  )
-}
-
-message(
-  "Direct RDS model prediction passed for ",
-  test_row_count,
-  " rows"
-)
-
-
-# =============================================================================
-# SAVE MODEL AND RECIPE FOR MODULE 08
-# =============================================================================
-
-dir.create(
-  rds_dir,
-  recursive = TRUE,
-  showWarnings = FALSE
-)
-
-if (!dir.exists(rds_dir)) {
-  stop(
-    paste0(
-      "Unable to create or access RDS directory:\n",
-      rds_dir
-    ),
-    call. = FALSE
-  )
-}
-
-module_07_model_output <- file.path(
-  rds_dir,
-  "model_fit_xgboost.rds"
-)
-
-module_07_recipe_output <- file.path(
-  rds_dir,
-  "traffic_recipe_prep_missing.rds"
-)
-
-write_rds_safely(
-  model_fit_xgboost,
-  module_07_model_output
-)
-
-write_rds_safely(
-  traffic_recipe_prep_missing,
-  module_07_recipe_output
-)
-
-
-# =============================================================================
-# RELOAD SAVED ARTIFACTS
-# =============================================================================
-
-saved_model <- read_required_rds(
-  module_07_model_output,
-  "Saved Module 07 model"
-)
-
-saved_recipe <- read_required_rds(
-  module_07_recipe_output,
-  "Saved Module 07 recipe"
-)
-
-if (!inherits(saved_model, "model_fit")) {
-  stop(
-    "The saved Module 07 model is not a model_fit object.",
-    call. = FALSE
-  )
-}
-
-if (
-  !"fit" %in% names(saved_model) ||
-    !any(
-      class(saved_model$fit) %in%
-        c(
-          "xgb.Booster",
-          "_xgb.Booster"
+  if (
+    "x" %in% recipe_input_variables &&
+      !"x" %in%
+        names(
+          traff_tbl_missing_for_scoring
         )
+  ) {
+    if (
+      !"record" %in%
+        names(
+          traff_tbl_missing_for_scoring
+        )
+    ) {
+      stop(
+        paste0(
+          "The Stage 1 recipe requires predictor x, ",
+          "but Stage 3 data contains neither x nor record."
+        ),
+        call. = FALSE
+      )
+    }
+
+    traff_tbl_missing_for_scoring <-
+      traff_tbl_missing_for_scoring %>%
+      dplyr::mutate(
+        x = record
+      )
+
+    x_compatibility_applied <- TRUE
+
+    message(
+      "Applied recipe compatibility mapping: x = record"
     )
-) {
+  }
+
+
+  # ---------------------------------------------------------------------------
+  # BAKE USING SAVED STAGE 1 RECIPE
+  #
+  # Stage 3 must not call prep().
+  # ---------------------------------------------------------------------------
+
+  traffic_recipe_train_missing <- tryCatch(
+    {
+      recipes::bake(
+        traffic_recipe_prep_missing,
+        new_data =
+          traff_tbl_missing_for_scoring
+      )
+    },
+    error = function(error_condition) {
+      stop(
+        paste0(
+          "The Stage 1 recipe could not bake Stage 3 data.\n",
+          "Reason: ",
+          conditionMessage(error_condition)
+        ),
+        call. = FALSE
+      )
+    }
+  )
+
+  if (
+    !is.data.frame(
+      traffic_recipe_train_missing
+    )
+  ) {
+    traffic_recipe_train_missing <-
+      as.data.frame(
+        traffic_recipe_train_missing
+      )
+  }
+
+  if (
+    nrow(traffic_recipe_train_missing) !=
+      nrow(traff_tbl_missing)
+  ) {
+    stop(
+      paste0(
+        "Recipe baking changed the missing-day row count.\n",
+        "Input rows: ",
+        nrow(traff_tbl_missing),
+        "\nBaked rows: ",
+        nrow(traffic_recipe_train_missing)
+      ),
+      call. = FALSE
+    )
+  }
+
+  recipe_bake_passed <- TRUE
+
+  message(
+    "Prepared recipe functional bake test passed"
+  )
+
+  message(
+    "Baked missing-day rows: ",
+    format(
+      nrow(
+        traffic_recipe_train_missing
+      ),
+      big.mark = ","
+    )
+  )
+
+  message(
+    "Baked model columns: ",
+    ncol(
+      traffic_recipe_train_missing
+    )
+  )
+
+
+  # ---------------------------------------------------------------------------
+  # TEST DIRECT RDS MODEL
+  # ---------------------------------------------------------------------------
+
+  test_row_count <- min(
+    5L,
+    nrow(
+      traffic_recipe_train_missing
+    )
+  )
+
+  model_test_prediction <- tryCatch(
+    {
+      predict(
+        model_fit_xgboost,
+        new_data =
+          traffic_recipe_train_missing[
+            seq_len(test_row_count),
+            ,
+            drop = FALSE
+          ]
+      )
+    },
+    error = function(error_condition) {
+      stop(
+        paste0(
+          "The RDS model failed its test prediction.\n",
+          "UBJ was not loaded or used.\n",
+          "Reason: ",
+          conditionMessage(error_condition)
+        ),
+        call. = FALSE
+      )
+    }
+  )
+
+  if (
+    !is.data.frame(model_test_prediction) ||
+      !".pred" %in%
+        names(model_test_prediction) ||
+      nrow(model_test_prediction) !=
+        test_row_count ||
+      any(
+        !is.finite(
+          model_test_prediction$.pred
+        )
+      )
+  ) {
+    stop(
+      "The RDS model returned invalid test predictions.",
+      call. = FALSE
+    )
+  }
+
+  direct_rds_prediction_passed <- TRUE
+
+  message(
+    "Direct RDS model test passed for ",
+    test_row_count,
+    " rows"
+  )
+
+
+  # ---------------------------------------------------------------------------
+  # SCORE COMPLETE MISSING-DAY POPULATION
+  # ---------------------------------------------------------------------------
+
+  prediction_result <- tryCatch(
+    {
+      predict(
+        model_fit_xgboost,
+        new_data =
+          traffic_recipe_train_missing
+      )
+    },
+    error = function(error_condition) {
+      stop(
+        paste0(
+          "Missing-day RDS model prediction failed.\n",
+          "Reason: ",
+          conditionMessage(error_condition)
+        ),
+        call. = FALSE
+      )
+    }
+  )
+
+  if (
+    !is.data.frame(prediction_result) ||
+      !".pred" %in%
+        names(prediction_result)
+  ) {
+    stop(
+      "Model prediction output does not contain .pred.",
+      call. = FALSE
+    )
+  }
+
+  if (
+    nrow(prediction_result) !=
+      nrow(traff_tbl_missing)
+  ) {
+    stop(
+      paste0(
+        "Prediction row count is incorrect.\n",
+        "Expected: ",
+        nrow(traff_tbl_missing),
+        "\nReceived: ",
+        nrow(prediction_result)
+      ),
+      call. = FALSE
+    )
+  }
+
+  if (
+    anyNA(prediction_result$.pred) ||
+      any(
+        !is.finite(
+          prediction_result$.pred
+        )
+      )
+  ) {
+    stop(
+      "Model produced missing or non-finite log predictions.",
+      call. = FALSE
+    )
+  }
+
+
+  # ---------------------------------------------------------------------------
+  # BACK-TRANSFORM PREDICTIONS
+  #
+  # expm1(.pred) is equivalent to exp(.pred) - 1.
+  # ---------------------------------------------------------------------------
+
+  predicted_traffic_values <- expm1(
+    prediction_result$.pred
+  )
+
+  # Traffic counts cannot be negative. Apply the same zero-floor
+  # post-processing used by the monthly model-accuracy validation.
+  predicted_traffic_values <- pmax(
+    predicted_traffic_values,
+    0
+  )
+
+  if (
+    anyNA(predicted_traffic_values) ||
+      any(
+        !is.finite(
+          predicted_traffic_values
+        )
+      ) ||
+      any(
+        predicted_traffic_values < 0
+      )
+  ) {
+    stop(
+      "Back-transformed traffic predictions are invalid.",
+      call. = FALSE
+    )
+  }
+
+
+  # ---------------------------------------------------------------------------
+  # CREATE FINAL MISSING-DAY OUTPUT
+  #
+  # Use original traff_tbl_missing so temporary x does not enter
+  # the final output or break rbind().
+  # ---------------------------------------------------------------------------
+
+  train_prediction_xg_missing <-
+    traff_tbl_missing %>%
+    dplyr::mutate(
+      traffic_out =
+        predicted_traffic_values,
+      complete_day_status =
+        "missing"
+    )
+
+  message(
+    "Missing-day predictions completed successfully"
+  )
+}
+
+
+# =============================================================================
+# VALIDATE SCHEMA BEFORE FINAL ROW BINDING
+# =============================================================================
+
+complete_output <- traff_tbl_complete %>%
+  dplyr::mutate(
+    complete_day_status = "complete"
+  )
+
+zero_transaction_output <-
+  traff_tbl_zero_trans %>%
+  dplyr::mutate(
+    complete_day_status =
+      "complete_zero"
+  )
+
+complete_columns <- names(
+  complete_output
+)
+
+zero_columns <- names(
+  zero_transaction_output
+)
+
+missing_columns <- names(
+  train_prediction_xg_missing
+)
+
+if (!setequal(complete_columns, zero_columns)) {
   stop(
     paste0(
-      "The saved Module 07 model contains an invalid booster.\n",
-      "Internal class: ",
+      "Complete and complete-zero schemas do not match.",
+      "\nOnly in complete: ",
       paste(
-        class(saved_model$fit),
+        setdiff(
+          complete_columns,
+          zero_columns
+        ),
+        collapse = ", "
+      ),
+      "\nOnly in complete-zero: ",
+      paste(
+        setdiff(
+          zero_columns,
+          complete_columns
+        ),
         collapse = ", "
       )
     ),
@@ -696,142 +883,226 @@ if (
   )
 }
 
-if (!inherits(saved_recipe, "recipe")) {
-  stop(
-    "The saved Module 07 recipe is not a recipe object.",
-    call. = FALSE
-  )
-}
-
-
-# =============================================================================
-# RETEST SAVED RECIPE
-# =============================================================================
-
-saved_recipe_test_baked <- tryCatch(
-  {
-    recipes::bake(
-      saved_recipe,
-      new_data = test_scoring_data
-    )
-  },
-  error = function(error_condition) {
-    stop(
-      paste0(
-        "The saved Module 07 recipe failed its reload bake test.\n",
-        "Reason: ",
-        conditionMessage(error_condition)
-      ),
-      call. = FALSE
-    )
-  }
-)
-
-if (!is.data.frame(saved_recipe_test_baked)) {
-  saved_recipe_test_baked <- as.data.frame(
-    saved_recipe_test_baked
-  )
-}
-
-if (
-  nrow(saved_recipe_test_baked) !=
-    test_row_count
-) {
+if (!setequal(complete_columns, missing_columns)) {
   stop(
     paste0(
-      "The saved recipe changed the test row count.\n",
-      "Expected: ",
-      test_row_count,
-      "\nActual: ",
-      nrow(saved_recipe_test_baked)
+      "Complete and predicted-missing schemas do not match.",
+      "\nOnly in complete: ",
+      paste(
+        setdiff(
+          complete_columns,
+          missing_columns
+        ),
+        collapse = ", "
+      ),
+      "\nOnly in predicted missing: ",
+      paste(
+        setdiff(
+          missing_columns,
+          complete_columns
+        ),
+        collapse = ", "
+      )
     ),
     call. = FALSE
   )
 }
 
+zero_transaction_output <-
+  zero_transaction_output[
+    complete_columns
+  ]
+
+train_prediction_xg_missing <-
+  train_prediction_xg_missing[
+    complete_columns
+  ]
+
 
 # =============================================================================
-# RETEST SAVED RDS MODEL
+# REJOIN COMPLETE, ZERO-TRANSACTION, AND MISSING DAYS
 # =============================================================================
 
-saved_model_test_prediction <- tryCatch(
-  {
-    predict(
-      saved_model,
-      new_data = saved_recipe_test_baked
-    )
-  },
-  error = function(error_condition) {
-    stop(
-      paste0(
-        "The saved Module 07 RDS failed its reload prediction test.\n",
-        "Reason: ",
-        conditionMessage(error_condition)
-      ),
-      call. = FALSE
-    )
-  }
+traff_tbl_all_w_missing <- dplyr::bind_rows(
+  complete_output,
+  zero_transaction_output,
+  train_prediction_xg_missing
+)
+
+
+# =============================================================================
+# VALIDATE FINAL OUTPUT
+# =============================================================================
+
+expected_final_rows <- (
+  nrow(traff_tbl_complete) +
+    nrow(traff_tbl_zero_trans) +
+    nrow(train_prediction_xg_missing)
 )
 
 if (
-  !is.data.frame(saved_model_test_prediction) ||
-    !".pred" %in%
-      names(saved_model_test_prediction) ||
-    nrow(saved_model_test_prediction) !=
-      test_row_count ||
+  nrow(traff_tbl_all_w_missing) !=
+    expected_final_rows
+) {
+  stop(
+    paste0(
+      "Final Stage 3 row count is incorrect.\n",
+      "Expected: ",
+      expected_final_rows,
+      "\nActual: ",
+      nrow(traff_tbl_all_w_missing)
+    ),
+    call. = FALSE
+  )
+}
+
+if (
+  !"traffic_out" %in%
+    names(traff_tbl_all_w_missing)
+) {
+  stop(
+    "Final Stage 3 output does not contain traffic_out.",
+    call. = FALSE
+  )
+}
+
+if (
+  anyNA(
+    traff_tbl_all_w_missing$traffic_out
+  ) ||
     any(
       !is.finite(
-        saved_model_test_prediction$.pred
+        traff_tbl_all_w_missing$traffic_out
       )
     )
 ) {
   stop(
-    "The saved Module 07 model returned invalid reload predictions.",
+    "Final Stage 3 output contains invalid traffic values.",
     call. = FALSE
   )
 }
 
-maximum_reload_difference <- max(
-  abs(
-    test_prediction$.pred -
-      saved_model_test_prediction$.pred
-  )
+allowed_statuses <- c(
+  "complete",
+  "complete_zero",
+  "missing"
+)
+
+invalid_statuses <- setdiff(
+  unique(
+    traff_tbl_all_w_missing$
+      complete_day_status
+  ),
+  allowed_statuses
 )
 
 if (
-  !is.finite(maximum_reload_difference) ||
-    maximum_reload_difference > 1e-10
+  length(invalid_statuses) > 0L ||
+    anyNA(
+      traff_tbl_all_w_missing$
+        complete_day_status
+    )
 ) {
   stop(
     paste0(
-      "The saved Module 07 RDS changed predictions.\n",
-      "Maximum difference: ",
-      maximum_reload_difference
+      "Final output contains invalid statuses: ",
+      paste(
+        invalid_statuses,
+        collapse = ", "
+      )
     ),
     call. = FALSE
   )
 }
 
-
-# =============================================================================
-# FINAL OUTPUT VALIDATION
-# =============================================================================
-
-module_07_output_files <- c(
-  model = module_07_model_output,
-  recipe = module_07_recipe_output
+message(
+  "Final Stage 3 output validation passed"
 )
 
-missing_module_07_outputs <- module_07_output_files[
-  !file.exists(module_07_output_files)
-]
 
-if (length(missing_module_07_outputs) > 0L) {
+# =============================================================================
+# SAVE FINAL OUTPUTS
+# =============================================================================
+
+write_csv_safely(
+  traff_tbl_all_w_missing,
+  stage3_output_file
+)
+
+if (
+  exists(
+    "stage3_output_rds",
+    inherits = TRUE
+  ) &&
+    is.character(stage3_output_rds) &&
+    length(stage3_output_rds) == 1L &&
+    !is.na(stage3_output_rds) &&
+    nzchar(stage3_output_rds)
+) {
+  final_stage3_rds_file <-
+    stage3_output_rds
+} else {
+  final_stage3_rds_file <- file.path(
+    rds_dir,
+    "traff_tbl_all_w_missing.rds"
+  )
+}
+
+write_rds_safely(
+  traff_tbl_all_w_missing,
+  final_stage3_rds_file
+)
+
+
+# =============================================================================
+# COPY APPROVED STAGE 3 OUTPUT TO STABLE S3 LOCATION
+# =============================================================================
+
+stage3_current_s3_uri <- paste0(
+  "s3://analytics-ea-ds-dev/",
+  "ELASTICITY/Missing_Days_Imputation/output/output/",
+  "traff_tbl_all_w_missing_merch_3.21_w_FY25.csv"
+)
+
+aws_cli_path <- Sys.which(
+  "aws"
+)
+
+if (!nzchar(aws_cli_path)) {
+  stop(
+    "AWS CLI is not available in the Stage 3 container.",
+    call. = FALSE
+  )
+}
+
+copy_result <- system2(
+  command = aws_cli_path,
+  args = c(
+    "s3",
+    "cp",
+    stage3_output_file,
+    stage3_current_s3_uri,
+    "--only-show-errors"
+  ),
+  stdout = TRUE,
+  stderr = TRUE
+)
+
+copy_exit_status <- attr(
+  copy_result,
+  "status"
+)
+
+if (is.null(copy_exit_status)) {
+  copy_exit_status <- 0L
+}
+
+if (copy_exit_status != 0L) {
   stop(
     paste0(
-      "Module 07 output file(s) are missing:\n",
+      "Stage 3 output was created, but S3 upload failed.\n",
       paste(
-        missing_module_07_outputs,
+        copy_result,
         collapse = "\n"
       )
     ),
@@ -839,21 +1110,292 @@ if (length(missing_module_07_outputs) > 0L) {
   )
 }
 
-module_07_output_information <- file.info(
-  module_07_output_files
+
+# =============================================================================
+# PUBLISH STABLE INPUTS FOR STAGE 4 AND VALIDATION
+# =============================================================================
+
+validation_input_s3_prefix <- paste0(
+  "s3://analytics-ea-ds-dev/",
+  "ELASTICITY/Missing_Days_Imputation/output/output/"
 )
 
-empty_module_07_outputs <- module_07_output_files[
-  is.na(module_07_output_information$size) |
-    module_07_output_information$size <= 0
+full_traffic_history_file <- file.path(
+  rds_dir,
+  "full_traffic_history.rds"
+)
+
+traffic_locations_file <- file.path(
+  rds_dir,
+  "traff_locs_tbl.rds"
+)
+
+calendar_file <- file.path(
+  rds_dir,
+  "time_dimension_tbl.rds"
+)
+
+sales_file <- file.path(
+  rds_dir,
+  "sales.rds"
+)
+
+transactions_file <- file.path(
+  rds_dir,
+  "transactions.rds"
+)
+
+training_baseline_file <- file.path(
+  stage1_rds_dir,
+  "traffic_training.rds"
+)
+
+
+# =============================================================================
+# DEFINE FILES TO PUBLISH
+#
+# UBJ is intentionally excluded.
+# =============================================================================
+
+publish_files <- data.frame(
+  object_name = c(
+    "Stage 3 final traffic",
+    "Full traffic history",
+    "Traffic locations",
+    "Fiscal calendar",
+    "Sales",
+    "Transactions",
+    "Stage 1 training baseline",
+    "Approved model RDS",
+    "Approved prepared recipe"
+  ),
+  local_file = c(
+    stage3_output_file,
+    full_traffic_history_file,
+    traffic_locations_file,
+    calendar_file,
+    sales_file,
+    transactions_file,
+    training_baseline_file,
+    stage1_model_rds,
+    stage1_recipe_rds
+  ),
+  s3_filename = c(
+    "traff_tbl_all_w_missing_merch_3.21_w_FY25.csv",
+    "full_traffic_history.rds",
+    "traff_locs_tbl.rds",
+    "time_dimension_tbl.rds",
+    "sales.rds",
+    "transactions.rds",
+    "traffic_training.rds",
+    "model_fit_xgboost.rds",
+    "missing_days_recipe_prep.rds"
+  ),
+  stringsAsFactors = FALSE
+)
+
+
+# =============================================================================
+# VALIDATE PUBLISH FILES
+# =============================================================================
+
+missing_publish_files <- publish_files[
+  !file.exists(
+    publish_files$local_file
+  ),
+  ,
+  drop = FALSE
 ]
 
-if (length(empty_module_07_outputs) > 0L) {
+if (nrow(missing_publish_files) > 0L) {
   stop(
     paste0(
-      "Module 07 output file(s) are empty:\n",
+      "Required publish file(s) are missing:\n",
       paste(
-        empty_module_07_outputs,
+        paste0(
+          missing_publish_files$object_name,
+          ": ",
+          missing_publish_files$local_file
+        ),
+        collapse = "\n"
+      )
+    ),
+    call. = FALSE
+  )
+}
+
+publish_file_information <- file.info(
+  publish_files$local_file
+)
+
+invalid_publish_files <- (
+  is.na(
+    publish_file_information$size
+  ) |
+    publish_file_information$size <= 0
+)
+
+if (any(invalid_publish_files)) {
+  stop(
+    paste0(
+      "One or more publish files are empty:\n",
+      paste(
+        publish_files$local_file[
+          invalid_publish_files
+        ],
+        collapse = "\n"
+      )
+    ),
+    call. = FALSE
+  )
+}
+
+
+# =============================================================================
+# UPLOAD STABLE FILES
+# =============================================================================
+
+upload_stable_file <- function(
+  local_file,
+  s3_filename,
+  object_name
+) {
+  destination_s3_uri <- paste0(
+    validation_input_s3_prefix,
+    s3_filename
+  )
+
+  message(
+    "Uploading ",
+    object_name,
+    " to ",
+    destination_s3_uri
+  )
+
+  upload_result <- system2(
+    command = aws_cli_path,
+    args = c(
+      "s3",
+      "cp",
+      local_file,
+      destination_s3_uri,
+      "--only-show-errors"
+    ),
+    stdout = TRUE,
+    stderr = TRUE
+  )
+
+  upload_exit_status <- attr(
+    upload_result,
+    "status"
+  )
+
+  if (is.null(upload_exit_status)) {
+    upload_exit_status <- 0L
+  }
+
+  if (upload_exit_status != 0L) {
+    stop(
+      paste0(
+        "Failed to upload ",
+        object_name,
+        ".\n",
+        paste(
+          upload_result,
+          collapse = "\n"
+        )
+      ),
+      call. = FALSE
+    )
+  }
+
+  destination_s3_uri
+}
+
+
+published_s3_uris <- character(
+  nrow(publish_files)
+)
+
+for (
+  file_index in
+    seq_len(nrow(publish_files))
+) {
+  published_s3_uris[
+    file_index
+  ] <- upload_stable_file(
+    local_file =
+      publish_files$local_file[
+        file_index
+      ],
+    s3_filename =
+      publish_files$s3_filename[
+        file_index
+      ],
+    object_name =
+      publish_files$object_name[
+        file_index
+      ]
+  )
+}
+
+publish_files$s3_uri <-
+  published_s3_uris
+
+publish_files$size_bytes <- as.numeric(
+  file.info(
+    publish_files$local_file
+  )$size
+)
+
+
+# =============================================================================
+# SAVE AND UPLOAD MANIFEST
+# =============================================================================
+
+publish_manifest_file <- file.path(
+  rds_dir,
+  "stage3_validation_input_manifest.csv"
+)
+
+write_csv_safely(
+  publish_files,
+  publish_manifest_file
+)
+
+publish_manifest_s3_uri <- paste0(
+  validation_input_s3_prefix,
+  "stage3_validation_input_manifest.csv"
+)
+
+manifest_result <- system2(
+  command = aws_cli_path,
+  args = c(
+    "s3",
+    "cp",
+    publish_manifest_file,
+    publish_manifest_s3_uri,
+    "--only-show-errors"
+  ),
+  stdout = TRUE,
+  stderr = TRUE
+)
+
+manifest_exit_status <- attr(
+  manifest_result,
+  "status"
+)
+
+if (is.null(manifest_exit_status)) {
+  manifest_exit_status <- 0L
+}
+
+if (manifest_exit_status != 0L) {
+  stop(
+    paste0(
+      "Manifest upload failed.\n",
+      paste(
+        manifest_result,
         collapse = "\n"
       )
     ),
@@ -868,55 +1410,41 @@ if (length(empty_module_07_outputs) > 0L) {
 
 message("")
 message("========================================")
-message("MODULE 07 COMPLETE")
+message("MODULE 08 COMPLETE")
 message("========================================")
 
 message(
-  "Stage 1 model source: ",
-  stage1_model_rds
+  "Model source: Stage 1 RDS"
 )
 
 message(
-  "Stage 1 recipe source: ",
-  stage1_recipe_rds
+  "UBJ loaded or used: NO"
 )
 
 message(
-  "Model output: ",
-  module_07_model_output
-)
-
-message(
-  "Recipe output: ",
-  module_07_recipe_output
-)
-
-message(
-  "Model wrapper class: ",
-  paste(
-    class(saved_model),
-    collapse = ", "
+  "Prepared recipe functional bake test: ",
+  ifelse(
+    nrow(traff_tbl_missing) == 0L,
+    "NOT REQUIRED",
+    ifelse(
+      recipe_bake_passed,
+      "PASSED",
+      "FAILED"
+    )
   )
 )
 
 message(
-  "Internal booster class: ",
-  paste(
-    class(saved_model$fit),
-    collapse = ", "
+  "Direct RDS prediction test: ",
+  ifelse(
+    nrow(traff_tbl_missing) == 0L,
+    "NOT REQUIRED",
+    ifelse(
+      direct_rds_prediction_passed,
+      "PASSED",
+      "FAILED"
+    )
   )
-)
-
-message(
-  "Recipe functional bake test: PASSED"
-)
-
-message(
-  "Direct RDS prediction test: PASSED"
-)
-
-message(
-  "Saved RDS reload prediction test: PASSED"
 )
 
 message(
@@ -929,14 +1457,55 @@ message(
 )
 
 message(
-  "Maximum reload prediction difference: ",
-  maximum_reload_difference
+  "Final rows: ",
+  format(
+    nrow(traff_tbl_all_w_missing),
+    big.mark = ","
+  )
 )
 
 message(
-  "UBJ loaded or used: NO"
+  "Complete rows: ",
+  format(
+    nrow(traff_tbl_complete),
+    big.mark = ","
+  )
 )
 
 message(
-  "Stage 3 Module 08 may use RDS directly: YES"
+  "Complete-zero rows: ",
+  format(
+    nrow(traff_tbl_zero_trans),
+    big.mark = ","
+  )
 )
+
+message(
+  "Missing rows scored: ",
+  format(
+    nrow(train_prediction_xg_missing),
+    big.mark = ","
+  )
+)
+
+message(
+  "CSV output: ",
+  stage3_output_file
+)
+
+message(
+  "RDS output: ",
+  final_stage3_rds_file
+)
+
+message(
+  "Stable S3 output: ",
+  stage3_current_s3_uri
+)
+
+message(
+  "Manifest: ",
+  publish_manifest_s3_uri
+)
+
+print("Finished")
