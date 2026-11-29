@@ -1,6 +1,9 @@
 
-# CELL 2 — AUTOMATIC STAGE 3 VALIDATION REPORT GENERATION
+# ================================================================
+# CELL 2 — AUTOMATED STAGE 3 VALIDATION REPORTS
 # Run after every successful Stage 3 pipeline execution.
+# Generates: Daily, Weekly, Monthly and YoY reports.
+# ================================================================
 
 from pathlib import Path
 from datetime import datetime
@@ -45,43 +48,37 @@ for folder in [
     folder.mkdir(parents=True, exist_ok=True)
 
 if not RSCRIPT.exists():
-    raise RuntimeError(
-        f"R environment missing. Run Cell 1 first: {RSCRIPT}"
-    )
+    raise RuntimeError("R environment not found. Run Cell 1 first.")
 
 if not SYNC_SCRIPT.exists():
-    raise RuntimeError(
-        f"S3 sync script not found: {SYNC_SCRIPT}"
-    )
+    raise FileNotFoundError(f"S3 sync script not found: {SYNC_SCRIPT}")
 
 SYNC_SCRIPT.chmod(0o755)
 
 
 # ================================================================
-# 2. SYNC LATEST STAGE 3 FILES FROM S3
+# 2. SYNC LATEST FILES FROM S3
 # ================================================================
 
 print("=" * 70)
-print("STEP 1 — SYNC LATEST STAGE 3 VALIDATION FILES")
+print("STEP 1 — SYNC LATEST STAGE 3 FILES")
 print("=" * 70)
 
 sync = subprocess.run(
     ["bash", str(SYNC_SCRIPT)],
     cwd=str(BASE_DIR),
-    text=True,
-    capture_output=True
+    capture_output=True,
+    text=True
 )
 
-if sync.stdout:
-    print(sync.stdout, end="")
-
+print(sync.stdout)
 if sync.stderr:
-    print(sync.stderr, end="")
+    print(sync.stderr)
 
 if sync.returncode != 0:
-    raise RuntimeError(
-        f"S3 synchronization failed: {sync.returncode}"
-    )
+    raise RuntimeError("S3 synchronization failed.")
+
+print("S3 synchronization completed.")
 
 
 # ================================================================
@@ -100,7 +97,7 @@ required_code_files = [
     "monthly_report.R",
     "12_year_over_year_validation.R",
     "12_year_over_year_report.R",
-    "run_validation_reports.R",
+    "run_validation_reports.R"
 ]
 
 required_input_files = [
@@ -112,24 +109,24 @@ required_input_files = [
     "transactions.rds",
     "traffic_training.rds",
     "official_missing_days_model_merch_Q4_2026.rds",
-    "missing_days_recipe_prep.rds",
+    "missing_days_recipe_prep.rds"
 ]
 
-missing = [
+missing_files = [
     str(CODE_DIR / name)
     for name in required_code_files
     if not (CODE_DIR / name).is_file()
 ]
 
-missing += [
+missing_files += [
     str(INPUT_DIR / name)
     for name in required_input_files
     if not (INPUT_DIR / name).is_file()
 ]
 
-if missing:
+if missing_files:
     raise FileNotFoundError(
-        "Required files are missing:\n" + "\n".join(missing)
+        "Missing required files:\n" + "\n".join(missing_files)
     )
 
 print(
@@ -139,7 +136,7 @@ print(
 
 
 # ================================================================
-# 4. DETERMINE LATEST COMPLETED STAGE 3 BUSINESS DATE
+# 4. RESOLVE LATEST COMPLETED STAGE 3 BUSINESS DATE
 # ================================================================
 
 print()
@@ -152,10 +149,10 @@ sales <- readRDS(Sys.getenv("SALES_FILE"))
 transactions <- readRDS(Sys.getenv("TRANSACTIONS_FILE"))
 traffic_history <- readRDS(Sys.getenv("TRAFFIC_HISTORY_FILE"))
 
-# Actual column names:
-# Sales                 -> trans_date
-# Transactions          -> trans_date
-# Full traffic history -> date
+# Actual schemas:
+# Sales: trans_date
+# Transactions: trans_date
+# Full traffic history: date
 
 if (!"trans_date" %in% names(sales)) {
     stop("Sales is missing trans_date.")
@@ -169,6 +166,7 @@ if (!"date" %in% names(traffic_history)) {
     stop("Traffic history is missing date.")
 }
 
+# Convert to Date objects.
 sales_dates <- as.Date(sales$trans_date)
 transaction_dates <- as.Date(transactions$trans_date)
 traffic_dates <- as.Date(traffic_history$date)
@@ -185,34 +183,61 @@ if (all(is.na(traffic_dates))) {
     stop("No valid dates found in traffic history.")
 }
 
-traffic_through_date <- max(traffic_dates, na.rm = TRUE)
+# Convert Date values to numeric days for safe comparison.
+traffic_numeric <- as.numeric(traffic_dates)
 
-completed_common_dates <- intersect(
-    unique(sales_dates),
-    unique(transaction_dates)
+sales_numeric <- unique(
+    as.numeric(sales_dates[!is.na(sales_dates)])
 )
 
-completed_common_dates <- completed_common_dates[
-    !is.na(completed_common_dates) &
-    completed_common_dates <= traffic_through_date
+transaction_numeric <- unique(
+    as.numeric(transaction_dates[!is.na(transaction_dates)])
+)
+
+traffic_through_numeric <- max(
+    traffic_numeric,
+    na.rm = TRUE
+)
+
+# Find dates present in both sales and transactions.
+common_dates <- intersect(
+    sales_numeric,
+    transaction_numeric
+)
+
+# Restrict to dates supported by counter-traffic history.
+common_dates <- common_dates[
+    common_dates <= traffic_through_numeric
 ]
 
-if (length(completed_common_dates) == 0) {
-    stop("No completed common business date was found.")
+if (length(common_dates) == 0) {
+    stop("No completed common business date found.")
 }
 
-latest_date <- max(completed_common_dates, na.rm = TRUE)
+# Select latest completed business date.
+latest_numeric <- max(common_dates, na.rm = TRUE)
+
+# Restore Date class explicitly before formatting.
+latest_date <- as.Date(
+    latest_numeric,
+    origin = "1970-01-01"
+)
+
+traffic_through <- as.Date(
+    traffic_through_numeric,
+    origin = "1970-01-01"
+)
 
 cat(
     "LATEST_STAGE3_BUSINESS_DATE=",
-    format(latest_date, "%Y-%m-%d"),
+    format(latest_date, format = "%Y-%m-%d"),
     "\n",
     sep = ""
 )
 
 cat(
     "COUNTER_TRAFFIC_THROUGH_DATE=",
-    format(traffic_through_date, "%Y-%m-%d"),
+    format(traffic_through, format = "%Y-%m-%d"),
     "\n",
     sep = ""
 )
@@ -232,8 +257,8 @@ date_result = subprocess.run(
     [str(RSCRIPT), "-e", date_resolver],
     cwd=str(CODE_DIR),
     env=date_environment,
-    text=True,
-    capture_output=True
+    capture_output=True,
+    text=True
 )
 
 if date_result.stdout:
@@ -244,32 +269,32 @@ if date_result.stderr:
 
 if date_result.returncode != 0:
     raise RuntimeError(
-        "Could not resolve the latest completed Stage 3 business date."
+        "Could not resolve latest Stage 3 business date."
     )
 
-match = re.search(
+date_match = re.search(
     r"LATEST_STAGE3_BUSINESS_DATE=(\d{4}-\d{2}-\d{2})",
     date_result.stdout
 )
 
-if not match:
+if not date_match:
     raise RuntimeError(
         "Date resolver did not return a valid business date."
     )
 
-STAGE3_BUSINESS_DATE = match.group(1)
+STAGE3_BUSINESS_DATE = date_match.group(1)
 
-print()
-print("Selected Stage 3 business date:", STAGE3_BUSINESS_DATE)
+print("Selected business date:", STAGE3_BUSINESS_DATE)
 
 
 # ================================================================
-# 5. VALIDATION ENVIRONMENT
+# 5. CONFIGURE VALIDATION ENVIRONMENT
 # ================================================================
 
 validation_environment = os.environ.copy()
 
 validation_environment.update({
+
     "PATH": (
         f"{R_ENV_DIR / 'bin'}:"
         f"{os.environ.get('PATH', '')}"
@@ -288,7 +313,7 @@ validation_environment.update({
 
     "STAGE3_CONFIGURATION_FILE": str(CONFIG_FILE),
 
-    # Use the latest completed Stage 3 date.
+    # Explicit latest Stage 3 business date.
     "STAGE3_BUSINESS_DATE": STAGE3_BUSINESS_DATE,
 
     "VALIDATION_OVERWRITE_REPORTS": "true",
@@ -311,15 +336,19 @@ validation_environment.update({
     "YOY_FLAT_TOLERANCE_PERCENT": "1",
 
     "YOY_STAGE3_FILE": str(STAGE3_FILE),
+
     "YOY_TRAFFIC_HISTORY_FILE": str(
         INPUT_DIR / "full_traffic_history.rds"
     ),
+
     "YOY_COUNTER_LOCATIONS_FILE": str(
         INPUT_DIR / "traff_locs_tbl.rds"
     ),
+
     "YOY_CALENDAR_FILE": str(
         INPUT_DIR / "time_dimension_tbl.rds"
     ),
+
     "STAGE3_FINAL_FILE": str(STAGE3_FILE),
 
     "TIME_DIMENSION_FILE": str(
@@ -327,7 +356,7 @@ validation_environment.update({
     ),
 
     "VALIDATION_DIR": str(VALIDATION_DIR),
-    "REPORT_DIR": str(REPORT_DIR),
+    "REPORT_DIR": str(REPORT_DIR)
 })
 
 
@@ -336,7 +365,7 @@ validation_environment.update({
 # ================================================================
 
 print()
-print("STEP 3 — CLEAR PREVIOUS LOCAL REPORT OUTPUTS")
+print("STEP 3 — CLEAR PREVIOUS LOCAL OUTPUTS")
 
 for directory in [VALIDATION_DIR, REPORT_DIR]:
 
@@ -377,8 +406,8 @@ for filename in required_code_files:
         ],
         cwd=str(CODE_DIR),
         env=validation_environment,
-        text=True,
-        capture_output=True
+        capture_output=True,
+        text=True
     )
 
     if check.stdout:
@@ -392,17 +421,19 @@ for filename in required_code_files:
             f"R syntax check failed: {filename}"
         )
 
+print("All R scripts passed syntax checks.")
+
 
 # ================================================================
-# 8. RUN ALL 10 VALIDATION MODULES
+# 8. EXECUTE VALIDATION RUNNER
 # ================================================================
 
 print()
 print("=" * 70)
-print("STEP 5 — EXECUTE ALL FOUR REPORTS")
+print("STEP 5 — EXECUTE ALL VALIDATION REPORTS")
 print("=" * 70)
 
-print("Business date:", STAGE3_BUSINESS_DATE)
+print("Stage 3 business date:", STAGE3_BUSINESS_DATE)
 
 run_timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
 
@@ -428,7 +459,7 @@ with log_file.open("w", encoding="utf-8") as log_handle:
 
     if process.stdout is None:
         raise RuntimeError(
-            "Could not capture R validation output."
+            "Could not capture validation output."
         )
 
     for line in process.stdout:
@@ -463,7 +494,9 @@ expected_types = {
     "yoy"
 }
 
-reports = sorted(REPORT_DIR.glob("*.xlsx"))
+reports = sorted(
+    REPORT_DIR.glob("*.xlsx")
+)
 
 reports_by_type = {}
 
@@ -475,9 +508,13 @@ for report in reports:
         report_type, []
     ).append(report)
 
-missing_types = expected_types - set(reports_by_type)
+missing_types = (
+    expected_types - set(reports_by_type)
+)
 
-unexpected_types = set(reports_by_type) - expected_types
+unexpected_types = (
+    set(reports_by_type) - expected_types
+)
 
 duplicates = {
     report_type: files
@@ -509,7 +546,7 @@ for report_type in [
 
     report = reports_by_type[report_type][0]
 
-    if report.stat().st_size <= 0:
+    if report.stat().st_size == 0:
         raise RuntimeError(
             f"Generated report is empty: {report}"
         )
@@ -530,13 +567,13 @@ print("=" * 70)
 print("STAGE 3 VALIDATION REPORTS COMPLETED")
 print("=" * 70)
 
-print("Stage 3 business date:", STAGE3_BUSINESS_DATE)
+print("Business date:", STAGE3_BUSINESS_DATE)
 print("Reports directory:", REPORT_DIR)
 print("Execution log:", log_file)
 
 print()
-print("Successfully verified:")
-print("1. Daily report")
-print("2. Weekly report")
-print("3. Monthly report")
-print("4. Year-over-Year report")
+print("GENERATED REPORTS:")
+print("1. Daily")
+print("2. Weekly")
+print("3. Monthly")
+print("4. Year-over-Year")
