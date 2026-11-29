@@ -1,13 +1,18 @@
+import pandas as pd
 import os
 
-validation_dir = (
+csv_path = (
     "/home/ec2-user/SageMaker/stage3-notebooks/"
-    "stage3_validations/work/validation"
+    "stage3_validations/work/validation/"
+    "monthly_model_accuracy_store_date_detail.csv"
 )
 
-for filename in [
-    "monthly_model_accuracy_store_date_detail.csv",
-    "monthly_model_accuracy_detail.rds"
-]:
-    path = os.path.join(validation_dir, filename)
-    print(filename, "EXISTS:", os.path.exists(path))
+df = pd.read_csv(csv_path, nrows=10)
+
+print("Columns:")
+print(df.columns.tolist())
+
+print("\nFirst 10 rows:")
+print(df.to_string(index=False))
+
+print("\nFile size (MB):", round(os.path.getsize(csv_path) / (1024**2), 2))
