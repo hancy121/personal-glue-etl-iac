@@ -1,254 +1,68 @@
 # =============================================================================
-# STAGE 3: DAILY MISSING-DAYS IMPUTATION
-# MODULE 00: PACKAGES AND CONFIGURATION
-# AWS SAGEMAKER
-#
-# MODEL CONTRACT
-# Stage 3 loads the complete Stage 1 parsnip model_fit RDS.
-# Stage 3 uses the Stage 1 prepared recipe RDS.
-# Stage 3 uses the Stage 1 transaction converter RDS.
-# Stage 3 does not require or load a UBJ model.
+# MODULE 07
+# LOAD MISSING-DAYS RDS MODEL AND PREPARED RECIPE
 # =============================================================================
 
-message("========================================")
-message("STAGE 3 CONFIGURATION STARTED")
-message("========================================")
-
-
-# =============================================================================
-# PIPELINE NODE INFORMATION
-# =============================================================================
-
-pipeline_module_name <- toupper(
-  trimws(
-    Sys.getenv(
-      "PIPELINE_MODULE_NAME",
-      unset = "MODULE_00"
-    )
-  )
+source(
+  "00_packages_and_configuration.R",
+  local = TRUE
 )
 
-pipeline_execution_id <- trimws(
-  Sys.getenv(
-    "PIPELINE_EXECUTION_ID",
-    unset = "LOCAL_OR_UNSPECIFIED"
-  )
-)
-
-stage3_business_date <- trimws(
-  Sys.getenv(
-    "STAGE3_BUSINESS_DATE",
-    unset = "AUTO"
-  )
-)
-
-if (!nzchar(stage3_business_date)) {
-  stage3_business_date <- "AUTO"
-}
-
-stage3_business_date_is_auto <- (
-  toupper(stage3_business_date) == "AUTO"
-)
-
-message(
-  "Pipeline module: ",
-  pipeline_module_name
-)
-
-message(
-  "Pipeline execution ID: ",
-  pipeline_execution_id
-)
-
-message(
-  "Stage 3 business date parameter: ",
-  stage3_business_date
-)
-
-message(
-  "Automatic business date selection: ",
-  stage3_business_date_is_auto
-)
+message("MODULE 07 STARTED")
+message("Stage 1 model RDS: ", stage1_model_rds)
+message("Stage 1 prepared recipe: ", stage1_recipe_rds)
+message("Stage 1 model S3 URI: ", stage1_model_s3_uri)
+message("Stage 1 recipe S3 URI: ", stage1_recipe_s3_uri)
+message("RDS directory: ", rds_dir)
+message("Model loading mode: direct parsnip model_fit RDS; no UBJ restoration")
 
 
 # =============================================================================
-# REQUIRED R PACKAGES
+# HELPER FUNCTIONS
 # =============================================================================
 
-required_stage3_packages <- c(
-  "tidyverse",
-  "lubridate",
-  "parsnip",
-  "janitor",
-  "recipes",
-  "xgboost",
-  "tis",
-  "data.table",
-  "jsonlite",
-  "openxlsx"
-)
-
-installed_package_status <- vapply(
-  required_stage3_packages,
-  requireNamespace,
-  logical(1),
-  quietly = TRUE
-)
-
-missing_stage3_packages <- required_stage3_packages[
-  !installed_package_status
-]
-
-if (length(missing_stage3_packages) > 0L) {
-  stop(
-    paste0(
-      "Required Stage 3 R package(s) are not installed:\n",
-      paste(
-        missing_stage3_packages,
-        collapse = "\n"
-      ),
-      "\n\nUpdate the Stage 3 container image before running the pipeline."
-    ),
-    call. = FALSE
-  )
-}
-
-message(
-  "Required R packages are installed: ",
-  paste(
-    required_stage3_packages,
-    collapse = ", "
-  )
-)
-
-
-# =============================================================================
-# LOAD COMMON PACKAGES
-# =============================================================================
-
-suppressPackageStartupMessages({
-  library(tidyverse)
-  library(lubridate)
-  library(parsnip)
-  library(janitor)
-  library(recipes)
-  library(xgboost)
-  library(tis)
-  library(data.table)
-  library(jsonlite)
-  library(openxlsx)
-})
-
-message("Common Stage 3 packages loaded successfully")
-
-
-# =============================================================================
-# COMMON HELPERS
-# =============================================================================
-
-read_boolean_environment <- function(
-  variable_name,
-  default_value = FALSE
-) {
-
-  default_text <- if (
-    isTRUE(default_value)
-  ) {
-    "true"
-  } else {
-    "false"
-  }
-
-  raw_value <- tolower(
-    trimws(
-      Sys.getenv(
-        variable_name,
-        unset = default_text
-      )
-    )
-  )
-
-  if (
-    raw_value %in%
-      c(
-        "true",
-        "1",
-        "yes",
-        "y"
-      )
-  ) {
-    return(TRUE)
-  }
-
-  if (
-    raw_value %in%
-      c(
-        "false",
-        "0",
-        "no",
-        "n",
-        ""
-      )
-  ) {
-    return(FALSE)
-  }
-
-  stop(
-    paste0(
-      variable_name,
-      " must be one of true, false, 1, 0, yes, no, y, or n. ",
-      "Received: ",
-      raw_value
-    ),
-    call. = FALSE
-  )
-}
-
-
-validate_scalar_path <- function(
-  path_value,
-  path_name
-) {
-
-  if (
-    !is.character(path_value) ||
-    length(path_value) != 1L ||
-    is.na(path_value) ||
-    !nzchar(path_value)
-  ) {
-    stop(
-      paste0(
-        path_name,
-        " must be one non-empty character path."
-      ),
-      call. = FALSE
-    )
-  }
-
-  invisible(TRUE)
-}
-
-
-validate_required_columns <- function(
-  data,
-  required_columns,
+validate_file <- function(
+  file_path,
   object_name
 ) {
-
-  missing_columns <- setdiff(
-    required_columns,
-    names(data)
-  )
-
-  if (length(missing_columns) > 0L) {
+  if (
+    length(file_path) != 1L ||
+    is.na(file_path) ||
+    !nzchar(file_path)
+  ) {
     stop(
       paste0(
         object_name,
-        " is missing required column(s): ",
-        paste(
-          missing_columns,
-          collapse = ", "
-        )
+        " path is invalid."
+      ),
+      call. = FALSE
+    )
+  }
+
+  if (!file.exists(file_path)) {
+    stop(
+      paste0(
+        object_name,
+        " was not found:\n",
+        file_path
+      ),
+      call. = FALSE
+    )
+  }
+
+  file_information <- file.info(
+    file_path
+  )
+
+  if (
+    is.na(file_information$size) ||
+    file_information$size <= 0
+  ) {
+    stop(
+      paste0(
+        object_name,
+        " is empty or unreadable:\n",
+        file_path
       ),
       call. = FALSE
     )
@@ -258,14 +72,30 @@ validate_required_columns <- function(
 }
 
 
-standardize_stage3_date <- function(values) {
+read_required_rds <- function(
+  file_path,
+  object_name
+) {
+  validate_file(
+    file_path,
+    object_name
+  )
 
-  data.table::as.IDate(
-    substr(
-      as.character(values),
-      1L,
-      10L
-    )
+  tryCatch(
+    readRDS(file_path),
+    error = function(error_condition) {
+      stop(
+        paste0(
+          "Failed to read ",
+          object_name,
+          ":\n",
+          file_path,
+          "\nReason: ",
+          conditionMessage(error_condition)
+        ),
+        call. = FALSE
+      )
+    }
   )
 }
 
@@ -274,42 +104,34 @@ write_rds_safely <- function(
   object,
   output_path
 ) {
+  dir.create(
+    dirname(output_path),
+    recursive = TRUE,
+    showWarnings = FALSE
+  )
 
-  temporary_path <- paste0(
+  temporary_output_path <- paste0(
     output_path,
     ".tmp"
   )
 
-  if (file.exists(temporary_path)) {
+  if (file.exists(temporary_output_path)) {
     unlink(
-      temporary_path,
+      temporary_output_path,
       force = TRUE
     )
   }
 
   saveRDS(
     object,
-    temporary_path,
+    temporary_output_path,
     compress = TRUE
   )
 
-  temporary_information <- file.info(
-    temporary_path
+  validate_file(
+    temporary_output_path,
+    "Temporary RDS output"
   )
-
-  if (
-    !file.exists(temporary_path) ||
-    is.na(temporary_information$size) ||
-    temporary_information$size <= 0
-  ) {
-    stop(
-      paste0(
-        "Failed to create temporary RDS output:\n",
-        temporary_path
-      ),
-      call. = FALSE
-    )
-  }
 
   if (file.exists(output_path)) {
     unlink(
@@ -318,934 +140,698 @@ write_rds_safely <- function(
     )
   }
 
-  if (!file.rename(
-    temporary_path,
+  rename_successful <- file.rename(
+    temporary_output_path,
     output_path
-  )) {
-    unlink(
-      temporary_path,
-      force = TRUE
-    )
+  )
+
+  if (!rename_successful) {
+    if (file.exists(temporary_output_path)) {
+      unlink(
+        temporary_output_path,
+        force = TRUE
+      )
+    }
 
     stop(
       paste0(
-        "Failed to create RDS output:\n",
+        "Failed to create final RDS output:\n",
         output_path
       ),
       call. = FALSE
     )
   }
 
-  invisible(output_path)
-}
-
-
-write_json_safely <- function(
-  object,
-  output_path
-) {
-
-  temporary_path <- paste0(
+  validate_file(
     output_path,
-    ".tmp"
+    "Final RDS output"
   )
-
-  if (file.exists(temporary_path)) {
-    unlink(
-      temporary_path,
-      force = TRUE
-    )
-  }
-
-  jsonlite::write_json(
-    object,
-    path = temporary_path,
-    pretty = TRUE,
-    auto_unbox = TRUE,
-    na = "null"
-  )
-
-  temporary_information <- file.info(
-    temporary_path
-  )
-
-  if (
-    !file.exists(temporary_path) ||
-    is.na(temporary_information$size) ||
-    temporary_information$size <= 0
-  ) {
-    stop(
-      paste0(
-        "Failed to create temporary JSON output:\n",
-        temporary_path
-      ),
-      call. = FALSE
-    )
-  }
-
-  if (file.exists(output_path)) {
-    unlink(
-      output_path,
-      force = TRUE
-    )
-  }
-
-  if (!file.rename(
-    temporary_path,
-    output_path
-  )) {
-    unlink(
-      temporary_path,
-      force = TRUE
-    )
-
-    stop(
-      paste0(
-        "Failed to create JSON output:\n",
-        output_path
-      ),
-      call. = FALSE
-    )
-  }
 
   invisible(output_path)
 }
 
 
 # =============================================================================
-# FORCE REPORT PARAMETERS
+# VALIDATE CONFIGURATION
 # =============================================================================
 
-force_weekly_validation <- read_boolean_environment(
-  "FORCE_WEEKLY_VALIDATION",
-  FALSE
+required_path_variables <- c(
+  "stage1_model_rds",
+  "stage1_recipe_rds",
+  "rds_dir"
 )
 
-force_monthly_validation <- read_boolean_environment(
-  "FORCE_MONTHLY_VALIDATION",
-  FALSE
-)
+missing_path_variables <- required_path_variables[
+  !vapply(
+    required_path_variables,
+    exists,
+    logical(1),
+    inherits = TRUE
+  )
+]
 
-message(
-  "Force weekly validation: ",
-  force_weekly_validation
-)
-
-message(
-  "Force monthly validation: ",
-  force_monthly_validation
-)
-
-
-# =============================================================================
-# SAGEMAKER ROOT PATHS
-# =============================================================================
-
-project_root <- Sys.getenv(
-  "PROJECT_ROOT",
-  unset = "/opt/ml/processing/input/runtime-code"
-)
-
-data_dir <- Sys.getenv(
-  "DATA_DIR",
-  unset = "/opt/ml/processing/input/reference_data"
-)
-
-stage1_dir <- Sys.getenv(
-  "STAGE1_DIR",
-  unset = "/opt/ml/processing/input/stage1_output"
-)
-
-prior_rds_dir <- Sys.getenv(
-  "PRIOR_RDS_DIR",
-  unset = "/opt/ml/processing/input/prior-rds"
-)
-
-configuration_input_dir <- Sys.getenv(
-  "CONFIGURATION_INPUT_DIR",
-  unset = "/opt/ml/processing/input/configuration"
-)
-
-stage3_final_input_dir <- Sys.getenv(
-  "STAGE3_FINAL_INPUT_DIR",
-  unset = "/opt/ml/processing/input/stage3-final"
-)
-
-validation_input_dir <- Sys.getenv(
-  "VALIDATION_INPUT_DIR",
-  unset = "/opt/ml/processing/input/validation"
-)
-
-output_dir <- Sys.getenv(
-  "OUTPUT_DIR",
-  unset = "/opt/ml/processing/output"
-)
-
-
-# =============================================================================
-# VALIDATE ROOT PATHS
-# =============================================================================
-
-configured_root_paths <- list(
-  project_root = project_root,
-  data_dir = data_dir,
-  stage1_dir = stage1_dir,
-  prior_rds_dir = prior_rds_dir,
-  configuration_input_dir = configuration_input_dir,
-  stage3_final_input_dir = stage3_final_input_dir,
-  validation_input_dir = validation_input_dir,
-  output_dir = output_dir
-)
-
-invisible(
-  lapply(
-    names(configured_root_paths),
-    function(path_name) {
-      validate_scalar_path(
-        configured_root_paths[[path_name]],
-        path_name
+if (length(missing_path_variables) > 0L) {
+  stop(
+    paste0(
+      "Required configuration variable(s) are missing: ",
+      paste(
+        missing_path_variables,
+        collapse = ", "
       )
-    }
+    ),
+    call. = FALSE
   )
+}
+
+configured_paths <- list(
+  stage1_model_rds = stage1_model_rds,
+  stage1_recipe_rds = stage1_recipe_rds,
+  rds_dir = rds_dir
 )
 
-
-# =============================================================================
-# REFERENCE DATASET PATHS
-# =============================================================================
-
-traffic_history_file <- Sys.getenv(
-  "TRAFFIC_HISTORY_FILE",
-  unset = file.path(
-    data_dir,
-    "full_traffic_history_storehours.csv"
+invalid_path_variables <- names(configured_paths)[
+  !vapply(
+    configured_paths,
+    function(path_value) {
+      is.character(path_value) &&
+        length(path_value) == 1L &&
+        !is.na(path_value) &&
+        nzchar(path_value)
+    },
+    logical(1)
   )
-)
+]
 
-location_file <- Sys.getenv(
-  "LOCATION_FILE",
-  unset = file.path(
-    data_dir,
-    "location_tbl.csv"
-  )
-)
-
-calendar_file <- Sys.getenv(
-  "CALENDAR_FILE",
-  unset = file.path(
-    data_dir,
-    "time_dimension_tbl.csv"
-  )
-)
-
-merch_positive_file <- Sys.getenv(
-  "MERCH_POSITIVE_FILE",
-  unset = file.path(
-    data_dir,
-    "full_sales_and_transactions_merch_positive.csv"
-  )
-)
-
-
-# =============================================================================
-# STAGE 1 ARTIFACT DIRECTORIES
-# =============================================================================
-
-stage1_model_dir <- Sys.getenv(
-  "STAGE1_MODEL_DIR",
-  unset = file.path(
-    stage1_dir,
-    "model"
-  )
-)
-
-stage1_rds_dir <- Sys.getenv(
-  "STAGE1_RDS_DIR",
-  unset = file.path(
-    stage1_dir,
-    "rds"
-  )
-)
-
-
-# =============================================================================
-# STAGE 1 OFFICIAL ARTIFACT PATHS
-#
-# Stage 3 uses:
-# 1. Complete parsnip model_fit RDS
-# 2. Prepared training recipe RDS
-# 3. Transaction converter RDS
-#
-# UBJ is not required.
-# =============================================================================
-
-stage1_model_rds <- Sys.getenv(
-  "STAGE1_MODEL_RDS",
-  unset = file.path(
-    stage1_model_dir,
-    "official_missing_days_model_merch_Q4_2026.rds"
-  )
-)
-
-stage1_recipe_rds <- Sys.getenv(
-  "STAGE1_RECIPE_RDS",
-  unset = file.path(
-    stage1_model_dir,
-    "missing_days_recipe_prep.rds"
-  )
-)
-
-
-# =============================================================================
-# DOWNLOAD THE MATCHED STAGE 1 MODEL AND RECIPE FROM S3
-#
-# Both artifacts must come from the same Stage 1 execution:
-# nw9xdmgnb0fz / module07model-tuning / model
-#
-# The SageMaker Processing execution role must have s3:GetObject access.
-# AWS CLI must be available in the Stage 3 container.
-# =============================================================================
-
-stage1_artifact_s3_prefix <- Sys.getenv(
-  "STAGE1_ARTIFACT_S3_PREFIX",
-  unset = paste0(
-    "s3://analytics-ea-ds-dev/",
-    "ELASTICITY/Traffic_Model_Backfill/",
-    "yearly-runs/nw9xdmgnb0fz/",
-    "module07model-tuning/model/"
-  )
-)
-
-stage1_model_s3_uri <- paste0(
-  sub("/+$", "", stage1_artifact_s3_prefix),
-  "/official_missing_days_model_merch_Q4_2026.rds"
-)
-
-stage1_recipe_s3_uri <- paste0(
-  sub("/+$", "", stage1_artifact_s3_prefix),
-  "/missing_days_recipe_prep.rds"
-)
-
-download_stage1_artifacts <- read_boolean_environment(
-  "DOWNLOAD_STAGE1_ARTIFACTS",
-  default_value = TRUE
-)
-
-if (isTRUE(download_stage1_artifacts)) {
-
-  dir.create(
-    stage1_model_dir,
-    recursive = TRUE,
-    showWarnings = FALSE
-  )
-
-  if (!nzchar(Sys.which("aws"))) {
-    stop(
-      paste0(
-        "AWS CLI was not found in the Stage 3 Processing container. ",
-        "Cannot download Stage 1 artifacts. Install AWS CLI in the image ",
-        "or configure the pipeline to mount the S3 artifacts as ProcessingInput."
-      ),
-      call. = FALSE
-    )
-  }
-
-  download_one_stage1_artifact <- function(
-    source_uri,
-    destination_path,
-    artifact_label
-  ) {
-
-    message(
-      "Downloading ",
-      artifact_label,
-      " from: ",
-      source_uri
-    )
-
-    download_status <- system2(
-      "aws",
-      args = c(
-        "s3",
-        "cp",
-        source_uri,
-        destination_path
-      ),
-      stdout = "",
-      stderr = ""
-    )
-
-    if (!identical(download_status, 0L)) {
-      stop(
-        paste0(
-          "Failed to download ",
-          artifact_label,
-          ". AWS CLI exit status: ",
-          download_status,
-          "\nSource: ",
-          source_uri,
-          "\nDestination: ",
-          destination_path
-        ),
-        call. = FALSE
+if (length(invalid_path_variables) > 0L) {
+  stop(
+    paste0(
+      "Invalid configuration path(s): ",
+      paste(
+        invalid_path_variables,
+        collapse = ", "
       )
-    }
-
-    if (
-      !file.exists(destination_path) ||
-      is.na(file.info(destination_path)$size) ||
-      file.info(destination_path)$size <= 0
-    ) {
-      stop(
-        paste0(
-          artifact_label,
-          " download completed but the local file is missing or empty: ",
-          destination_path
-        ),
-        call. = FALSE
-      )
-    }
-
-    message(
-      artifact_label,
-      " downloaded. Bytes: ",
-      format(file.info(destination_path)$size, big.mark = ",")
-    )
-
-    invisible(destination_path)
-  }
-
-  download_one_stage1_artifact(
-    stage1_model_s3_uri,
-    stage1_model_rds,
-    "Stage 1 model RDS"
-  )
-
-  download_one_stage1_artifact(
-    stage1_recipe_s3_uri,
-    stage1_recipe_rds,
-    "Stage 1 prepared recipe RDS"
+    ),
+    call. = FALSE
   )
 }
 
 
-stage1_transaction_converter <- Sys.getenv(
-  "STAGE1_TRANSACTION_CONVERTER",
-  unset = file.path(
-    stage1_rds_dir,
-    "transaction_converter_2.2.26.rds"
-  )
-)
-
-
 # =============================================================================
-# MODEL CONTRACT ALIASES
-#
-# These names provide a consistent RDS model contract for downstream modules.
-# No UBJ path is defined or required.
+# REQUIRED INPUT FILES
 # =============================================================================
 
-missing_days_model_rds <- stage1_model_rds
-missing_days_recipe_prep_rds <- stage1_recipe_rds
-transaction_converter_rds <- stage1_transaction_converter
-
-model_file <- stage1_model_rds
-model_rds_file <- stage1_model_rds
-
-recipe_file <- stage1_recipe_rds
-recipe_rds_file <- stage1_recipe_rds
-
-transaction_converter_file <- stage1_transaction_converter
-
-
-# =============================================================================
-# STAGE 3 OUTPUT DIRECTORIES
-# =============================================================================
-
-rds_dir <- Sys.getenv(
-  "RDS_DIR",
-  unset = file.path(
-    output_dir,
-    "rds"
-  )
-)
-
-validation_dir <- Sys.getenv(
-  "VALIDATION_DIR",
-  unset = file.path(
-    output_dir,
-    "validation"
-  )
-)
-
-final_output_dir <- Sys.getenv(
-  "FINAL_OUTPUT_DIR",
-  unset = file.path(
-    output_dir,
-    "final"
-  )
-)
-
-reports_dir <- Sys.getenv(
-  "REPORTS_DIR",
-  unset = file.path(
-    output_dir,
-    "reports"
-  )
-)
-
-daily_report_dir <- Sys.getenv(
-  "DAILY_REPORT_DIR",
-  unset = file.path(
-    reports_dir,
-    "daily"
-  )
-)
-
-weekly_report_dir <- Sys.getenv(
-  "WEEKLY_REPORT_DIR",
-  unset = file.path(
-    reports_dir,
-    "weekly"
-  )
-)
-
-monthly_report_dir <- Sys.getenv(
-  "MONTHLY_REPORT_DIR",
-  unset = file.path(
-    reports_dir,
-    "monthly"
-  )
-)
-
-module_00_output_dir <- Sys.getenv(
-  "MODULE_00_OUTPUT_DIR",
-  unset = file.path(
-    output_dir,
-    "packages-and-configuration"
-  )
-)
-
-
-# =============================================================================
-# STAGE 3 FINAL OUTPUT PATHS
-# =============================================================================
-
-stage3_output_file <- Sys.getenv(
-  "STAGE3_OUTPUT_FILE",
-  unset = file.path(
-    final_output_dir,
-    "traff_tbl_all_w_missing_merch_3.21_w_FY25.csv"
-  )
-)
-
-stage3_output_rds <- Sys.getenv(
-  "STAGE3_OUTPUT_RDS",
-  unset = file.path(
+required_artifact_files <- c(
+  model_wrapper = stage1_model_rds,
+  prepared_recipe = stage1_recipe_rds,
+  missing_scoring_data = file.path(
     rds_dir,
-    "traff_tbl_all_w_missing.rds"
+    "traff_tbl_missing.rds"
   )
 )
+
+missing_artifact_files <- required_artifact_files[
+  !file.exists(required_artifact_files)
+]
+
+if (length(missing_artifact_files) > 0L) {
+  stop(
+    paste0(
+      "Required Module 07 artifact file(s) were not found:\n",
+      paste(
+        missing_artifact_files,
+        collapse = "\n"
+      )
+    ),
+    call. = FALSE
+  )
+}
+
+artifact_file_information <- file.info(
+  required_artifact_files
+)
+
+empty_artifact_files <- required_artifact_files[
+  is.na(artifact_file_information$size) |
+    artifact_file_information$size <= 0
+]
+
+if (length(empty_artifact_files) > 0L) {
+  stop(
+    paste0(
+      "Required Module 07 artifact file(s) are empty:\n",
+      paste(
+        empty_artifact_files,
+        collapse = "\n"
+      )
+    ),
+    call. = FALSE
+  )
+}
 
 
 # =============================================================================
-# COMMON INTERMEDIATE RDS PATHS
+# LOAD STAGE 1 RDS MODEL DIRECTLY
 # =============================================================================
 
-full_traffic_history_rds <- Sys.getenv(
-  "FULL_TRAFFIC_HISTORY_RDS",
-  unset = file.path(
-    rds_dir,
-    "full_traffic_history.rds"
-  )
+model_fit_xgboost <- read_required_rds(
+  required_artifact_files[["model_wrapper"]],
+  "Stage 1 model RDS"
 )
 
-traffic_locations_rds <- Sys.getenv(
-  "TRAFFIC_LOCATIONS_RDS",
-  unset = file.path(
-    rds_dir,
-    "traff_locs_tbl.rds"
+if (!inherits(model_fit_xgboost, "model_fit")) {
+  stop(
+    paste0(
+      "The Stage 1 RDS is not a valid model_fit object.\n",
+      "Artifact: ",
+      stage1_model_rds,
+      "\nActual class: ",
+      paste(
+        class(model_fit_xgboost),
+        collapse = ", "
+      )
+    ),
+    call. = FALSE
   )
-)
+}
 
-time_dimension_rds <- Sys.getenv(
-  "TIME_DIMENSION_RDS",
-  unset = file.path(
-    rds_dir,
-    "time_dimension_tbl.rds"
+if (!"fit" %in% names(model_fit_xgboost)) {
+  stop(
+    "The Stage 1 RDS model does not contain the fit element.",
+    call. = FALSE
   )
-)
+}
 
-sales_rds <- Sys.getenv(
-  "SALES_RDS",
-  unset = file.path(
-    rds_dir,
-    "sales.rds"
+if (
+  !any(
+    class(model_fit_xgboost$fit) %in%
+      c(
+        "xgb.Booster",
+        "_xgb.Booster"
+      )
   )
-)
-
-transactions_rds <- Sys.getenv(
-  "TRANSACTIONS_RDS",
-  unset = file.path(
-    rds_dir,
-    "transactions.rds"
-  )
-)
-
-prepared_scoring_data_rds <- Sys.getenv(
-  "PREPARED_SCORING_DATA_RDS",
-  unset = file.path(
-    rds_dir,
-    "prepared_scoring_data.rds"
-  )
-)
-
-model_prediction_rds <- Sys.getenv(
-  "MODEL_PREDICTION_RDS",
-  unset = file.path(
-    rds_dir,
-    "model_prediction.rds"
-  )
-)
-
-
-# =============================================================================
-# VALIDATION OUTPUT PATHS
-# =============================================================================
-
-daily_validation_result_file <- Sys.getenv(
-  "DAILY_VALIDATION_RESULT_FILE",
-  unset = file.path(
-    validation_dir,
-    "daily_validation_result.rds"
-  )
-)
-
-daily_validation_status_file <- Sys.getenv(
-  "DAILY_VALIDATION_STATUS_FILE",
-  unset = file.path(
-    validation_dir,
-    "daily_validation_status.json"
-  )
-)
-
-reporting_readiness_file <- Sys.getenv(
-  "REPORTING_READINESS_FILE",
-  unset = file.path(
-    validation_dir,
-    "reporting_readiness.json"
-  )
-)
-
-reporting_readiness_rds_file <- Sys.getenv(
-  "REPORTING_READINESS_RDS_FILE",
-  unset = file.path(
-    validation_dir,
-    "reporting_readiness.rds"
-  )
-)
-
-weekly_validation_result_file <- Sys.getenv(
-  "WEEKLY_VALIDATION_RESULT_FILE",
-  unset = file.path(
-    validation_dir,
-    "weekly_validation_result.rds"
-  )
-)
-
-weekly_validation_status_file <- Sys.getenv(
-  "WEEKLY_VALIDATION_STATUS_FILE",
-  unset = file.path(
-    validation_dir,
-    "weekly_validation_status.json"
-  )
-)
-
-monthly_validation_result_file <- Sys.getenv(
-  "MONTHLY_VALIDATION_RESULT_FILE",
-  unset = file.path(
-    validation_dir,
-    "monthly_validation_result.rds"
-  )
-)
-
-monthly_validation_status_file <- Sys.getenv(
-  "MONTHLY_VALIDATION_STATUS_FILE",
-  unset = file.path(
-    validation_dir,
-    "monthly_validation_status.json"
-  )
-)
-
-
-# =============================================================================
-# REPORT OUTPUT PATHS
-# =============================================================================
-
-daily_report_latest_file <- Sys.getenv(
-  "DAILY_REPORT_LATEST_FILE",
-  unset = file.path(
-    daily_report_dir,
-    "stage3_daily_validation_latest.xlsx"
-  )
-)
-
-weekly_report_latest_file <- Sys.getenv(
-  "WEEKLY_REPORT_LATEST_FILE",
-  unset = file.path(
-    weekly_report_dir,
-    "stage3_weekly_latest.xlsx"
-  )
-)
-
-monthly_report_latest_file <- Sys.getenv(
-  "MONTHLY_REPORT_LATEST_FILE",
-  unset = file.path(
-    monthly_report_dir,
-    "stage3_monthly_latest.xlsx"
-  )
-)
-
-
-# =============================================================================
-# CREATE OUTPUT DIRECTORIES
-# =============================================================================
-
-required_output_directories <- unique(
-  c(
-    output_dir,
-    rds_dir,
-    validation_dir,
-    final_output_dir,
-    reports_dir,
-    daily_report_dir,
-    weekly_report_dir,
-    monthly_report_dir,
-    module_00_output_dir
-  )
-)
-
-for (
-  required_directory in
-  required_output_directories
 ) {
+  stop(
+    paste0(
+      "The Stage 1 RDS contains an invalid XGBoost booster.\n",
+      "Model wrapper class: ",
+      paste(
+        class(model_fit_xgboost),
+        collapse = ", "
+      ),
+      "\nInternal booster class: ",
+      paste(
+        class(model_fit_xgboost$fit),
+        collapse = ", "
+      )
+    ),
+    call. = FALSE
+  )
+}
 
-  validate_scalar_path(
-    required_directory,
-    "required_directory"
+message("Stage 1 RDS model loaded successfully")
+
+message(
+  "Model wrapper class: ",
+  paste(
+    class(model_fit_xgboost),
+    collapse = ", "
+  )
+)
+
+message(
+  "Internal booster class: ",
+  paste(
+    class(model_fit_xgboost$fit),
+    collapse = ", "
+  )
+)
+
+
+# =============================================================================
+# LOAD STAGE 1 RECIPE
+#
+# Do not use recipe$trained as an acceptance test.
+# Successful bake() is the functional recipe validation.
+# =============================================================================
+
+traffic_recipe_prep_missing <- read_required_rds(
+  required_artifact_files[["prepared_recipe"]],
+  "Stage 1 prepared recipe"
+)
+
+if (!inherits(traffic_recipe_prep_missing, "recipe")) {
+  stop(
+    paste0(
+      "The Stage 1 recipe is not a recipe object.\n",
+      "Artifact: ",
+      stage1_recipe_rds,
+      "\nActual class: ",
+      paste(
+        class(traffic_recipe_prep_missing),
+        collapse = ", "
+      )
+    ),
+    call. = FALSE
+  )
+}
+
+message(
+  "Stage 1 recipe object loaded successfully"
+)
+
+
+# =============================================================================
+# LOAD MISSING-DAY SCORING POPULATION
+# =============================================================================
+
+traff_tbl_missing <- read_required_rds(
+  required_artifact_files[["missing_scoring_data"]],
+  "Missing-day scoring population"
+)
+
+if (!is.data.frame(traff_tbl_missing)) {
+  stop(
+    "traff_tbl_missing.rds does not contain a data frame.",
+    call. = FALSE
+  )
+}
+
+if (nrow(traff_tbl_missing) == 0L) {
+  stop(
+    "The missing-day scoring population contains no rows.",
+    call. = FALSE
+  )
+}
+
+message(
+  "Missing-day scoring rows: ",
+  format(
+    nrow(traff_tbl_missing),
+    big.mark = ","
+  )
+)
+
+
+# =============================================================================
+# IDENTIFY RECIPE INPUT VARIABLES
+# =============================================================================
+
+recipe_input_variables <- character(0)
+
+if (
+  is.data.frame(
+    traffic_recipe_prep_missing$var_info
+  ) &&
+    "variable" %in%
+      names(
+        traffic_recipe_prep_missing$var_info
+      )
+) {
+  recipe_input_variables <- unique(
+    as.character(
+      traffic_recipe_prep_missing$var_info$variable
+    )
   )
 
-  dir.create(
-    required_directory,
-    recursive = TRUE,
-    showWarnings = FALSE
-  )
+  recipe_input_variables <- recipe_input_variables[
+    !is.na(recipe_input_variables) &
+      nzchar(recipe_input_variables)
+  ]
+}
 
-  if (!dir.exists(required_directory)) {
+
+# =============================================================================
+# CREATE TEST POPULATION
+# =============================================================================
+
+test_row_count <- min(
+  5L,
+  nrow(traff_tbl_missing)
+)
+
+test_scoring_data <- traff_tbl_missing[
+  seq_len(test_row_count),
+  ,
+  drop = FALSE
+]
+
+x_compatibility_applied <- FALSE
+
+if (
+  "x" %in% recipe_input_variables &&
+    !"x" %in% names(test_scoring_data)
+) {
+  if (!"record" %in% names(test_scoring_data)) {
     stop(
       paste0(
-        "Unable to create or access output directory:\n",
-        required_directory
+        "The Stage 1 recipe requires predictor x, ",
+        "but Stage 3 data contains neither x nor record."
       ),
       call. = FALSE
     )
   }
+
+  test_scoring_data <- test_scoring_data %>%
+    dplyr::mutate(
+      x = record
+    )
+
+  x_compatibility_applied <- TRUE
+
+  message(
+    "Applied recipe compatibility mapping: x = record"
+  )
 }
 
-message("Stage 3 output directories check complete")
-
 
 # =============================================================================
-# MODULE 00 CONFIGURATION OUTPUTS
+# FUNCTIONALLY VALIDATE STAGE 1 RECIPE
 # =============================================================================
 
-module_00_configuration_rds <- file.path(
-  module_00_output_dir,
-  "stage3_configuration.rds"
-)
-
-module_00_configuration_json <- file.path(
-  module_00_output_dir,
-  "stage3_configuration.json"
-)
-
-module_00_success_file <- file.path(
-  module_00_output_dir,
-  "_SUCCESS"
-)
-
-
-# =============================================================================
-# CONFIGURATION MANIFEST
-# =============================================================================
-
-stage3_configuration_manifest <- list(
-  stage =
-    "STAGE3",
-
-  module =
-    "MODULE_00",
-
-  model_contract =
-    "PARSNIP_MODEL_FIT_RDS_WITH_PREPARED_RECIPE_RDS",
-
-  ubj_required =
-    FALSE,
-
-  pipeline_module_name =
-    pipeline_module_name,
-
-  pipeline_execution_id =
-    pipeline_execution_id,
-
-  stage3_business_date =
-    stage3_business_date,
-
-  stage3_business_date_is_auto =
-    stage3_business_date_is_auto,
-
-  force_weekly_validation =
-    force_weekly_validation,
-
-  force_monthly_validation =
-    force_monthly_validation,
-
-  project_root =
-    project_root,
-
-  data_dir =
-    data_dir,
-
-  stage1_dir =
-    stage1_dir,
-
-  prior_rds_dir =
-    prior_rds_dir,
-
-  output_dir =
-    output_dir,
-
-  rds_dir =
-    rds_dir,
-
-  validation_dir =
-    validation_dir,
-
-  final_output_dir =
-    final_output_dir,
-
-  reports_dir =
-    reports_dir,
-
-  daily_report_dir =
-    daily_report_dir,
-
-  weekly_report_dir =
-    weekly_report_dir,
-
-  monthly_report_dir =
-    monthly_report_dir,
-
-  traffic_history_file =
-    traffic_history_file,
-
-  location_file =
-    location_file,
-
-  calendar_file =
-    calendar_file,
-
-  merch_positive_file =
-    merch_positive_file,
-
-  stage1_model_rds =
-    stage1_model_rds,
-
-  stage1_recipe_rds =
-    stage1_recipe_rds,
-
-  stage1_transaction_converter =
-    stage1_transaction_converter,
-
-  stage3_output_file =
-    stage3_output_file,
-
-  stage3_output_rds =
-    stage3_output_rds,
-
-  created_at =
-    as.character(
-      Sys.time()
+test_baked_data <- tryCatch(
+  {
+    recipes::bake(
+      traffic_recipe_prep_missing,
+      new_data = test_scoring_data
     )
+  },
+  error = function(error_condition) {
+    stop(
+      paste0(
+        "The Stage 1 recipe could not bake Stage 3 test data.\n",
+        "Reason: ",
+        conditionMessage(error_condition)
+      ),
+      call. = FALSE
+    )
+  }
+)
+
+if (!is.data.frame(test_baked_data)) {
+  test_baked_data <- as.data.frame(
+    test_baked_data
+  )
+}
+
+if (nrow(test_baked_data) != test_row_count) {
+  stop(
+    paste0(
+      "The Stage 1 recipe changed the test row count.\n",
+      "Expected: ",
+      test_row_count,
+      "\nActual: ",
+      nrow(test_baked_data)
+    ),
+    call. = FALSE
+  )
+}
+
+if (!"traffic_out" %in% names(test_baked_data)) {
+  stop(
+    "The baked test data does not contain traffic_out.",
+    call. = FALSE
+  )
+}
+
+message(
+  "Prepared recipe functional bake test passed",
+  "\nRows tested: ",
+  test_row_count,
+  "\nBaked columns: ",
+  ncol(test_baked_data)
 )
 
 
 # =============================================================================
-# SAVE MODULE 00 CONFIGURATION OUTPUTS
+# TEST DIRECT RDS MODEL PREDICTION
+#
+# No UBJ is loaded or inserted.
 # =============================================================================
+
+test_prediction <- tryCatch(
+  {
+    predict(
+      model_fit_xgboost,
+      new_data = test_baked_data
+    )
+  },
+  error = function(error_condition) {
+    stop(
+      paste0(
+        "The Stage 1 RDS model failed direct prediction.\n",
+        "UBJ was not loaded or used.\n",
+        "Reason: ",
+        conditionMessage(error_condition)
+      ),
+      call. = FALSE
+    )
+  }
+)
+
+if (
+  !is.data.frame(test_prediction) ||
+    !".pred" %in% names(test_prediction) ||
+    nrow(test_prediction) != test_row_count ||
+    any(
+      !is.finite(
+        test_prediction$.pred
+      )
+    )
+) {
+  stop(
+    "The Stage 1 RDS model returned invalid test predictions.",
+    call. = FALSE
+  )
+}
+
+message(
+  "Direct RDS model prediction passed for ",
+  test_row_count,
+  " rows"
+)
+
+
+# =============================================================================
+# SAVE MODEL AND RECIPE FOR MODULE 08
+# =============================================================================
+
+dir.create(
+  rds_dir,
+  recursive = TRUE,
+  showWarnings = FALSE
+)
+
+if (!dir.exists(rds_dir)) {
+  stop(
+    paste0(
+      "Unable to create or access RDS directory:\n",
+      rds_dir
+    ),
+    call. = FALSE
+  )
+}
+
+module_07_model_output <- file.path(
+  rds_dir,
+  "model_fit_xgboost.rds"
+)
+
+module_07_recipe_output <- file.path(
+  rds_dir,
+  "traffic_recipe_prep_missing.rds"
+)
 
 write_rds_safely(
-  stage3_configuration_manifest,
-  module_00_configuration_rds
+  model_fit_xgboost,
+  module_07_model_output
 )
 
-write_json_safely(
-  stage3_configuration_manifest,
-  module_00_configuration_json
+write_rds_safely(
+  traffic_recipe_prep_missing,
+  module_07_recipe_output
 )
 
-if (file.exists(module_00_success_file)) {
-  unlink(
-    module_00_success_file,
-    force = TRUE
+
+# =============================================================================
+# RELOAD SAVED ARTIFACTS
+# =============================================================================
+
+saved_model <- read_required_rds(
+  module_07_model_output,
+  "Saved Module 07 model"
+)
+
+saved_recipe <- read_required_rds(
+  module_07_recipe_output,
+  "Saved Module 07 recipe"
+)
+
+if (!inherits(saved_model, "model_fit")) {
+  stop(
+    "The saved Module 07 model is not a model_fit object.",
+    call. = FALSE
   )
 }
 
-writeLines(
-  c(
-    "STAGE3 MODULE 00 COMPLETE",
-    paste0(
-      "PIPELINE_EXECUTION_ID=",
-      pipeline_execution_id
-    ),
-    paste0(
-      "PIPELINE_MODULE_NAME=",
-      pipeline_module_name
-    ),
-    paste0(
-      "MODEL_CONTRACT=PARSNIP_MODEL_FIT_RDS_WITH_PREPARED_RECIPE_RDS"
-    ),
-    paste0(
-      "UBJ_REQUIRED=FALSE"
-    ),
-    paste0(
-      "BUSINESS_DATE=",
-      stage3_business_date
-    ),
-    paste0(
-      "CREATED_AT=",
-      Sys.time()
+if (
+  !"fit" %in% names(saved_model) ||
+    !any(
+      class(saved_model$fit) %in%
+        c(
+          "xgb.Booster",
+          "_xgb.Booster"
+        )
     )
-  ),
-  con = module_00_success_file
-)
-
-required_module_00_outputs <- c(
-  module_00_configuration_rds,
-  module_00_configuration_json,
-  module_00_success_file
-)
-
-missing_module_00_outputs <- required_module_00_outputs[
-  !file.exists(required_module_00_outputs)
-]
-
-if (length(missing_module_00_outputs) > 0L) {
+) {
   stop(
     paste0(
-      "Module 00 output file(s) were not created:\n",
+      "The saved Module 07 model contains an invalid booster.\n",
+      "Internal class: ",
       paste(
-        missing_module_00_outputs,
+        class(saved_model$fit),
+        collapse = ", "
+      )
+    ),
+    call. = FALSE
+  )
+}
+
+if (!inherits(saved_recipe, "recipe")) {
+  stop(
+    "The saved Module 07 recipe is not a recipe object.",
+    call. = FALSE
+  )
+}
+
+
+# =============================================================================
+# RETEST SAVED RECIPE
+# =============================================================================
+
+saved_recipe_test_baked <- tryCatch(
+  {
+    recipes::bake(
+      saved_recipe,
+      new_data = test_scoring_data
+    )
+  },
+  error = function(error_condition) {
+    stop(
+      paste0(
+        "The saved Module 07 recipe failed its reload bake test.\n",
+        "Reason: ",
+        conditionMessage(error_condition)
+      ),
+      call. = FALSE
+    )
+  }
+)
+
+if (!is.data.frame(saved_recipe_test_baked)) {
+  saved_recipe_test_baked <- as.data.frame(
+    saved_recipe_test_baked
+  )
+}
+
+if (
+  nrow(saved_recipe_test_baked) !=
+    test_row_count
+) {
+  stop(
+    paste0(
+      "The saved recipe changed the test row count.\n",
+      "Expected: ",
+      test_row_count,
+      "\nActual: ",
+      nrow(saved_recipe_test_baked)
+    ),
+    call. = FALSE
+  )
+}
+
+
+# =============================================================================
+# RETEST SAVED RDS MODEL
+# =============================================================================
+
+saved_model_test_prediction <- tryCatch(
+  {
+    predict(
+      saved_model,
+      new_data = saved_recipe_test_baked
+    )
+  },
+  error = function(error_condition) {
+    stop(
+      paste0(
+        "The saved Module 07 RDS failed its reload prediction test.\n",
+        "Reason: ",
+        conditionMessage(error_condition)
+      ),
+      call. = FALSE
+    )
+  }
+)
+
+if (
+  !is.data.frame(saved_model_test_prediction) ||
+    !".pred" %in%
+      names(saved_model_test_prediction) ||
+    nrow(saved_model_test_prediction) !=
+      test_row_count ||
+    any(
+      !is.finite(
+        saved_model_test_prediction$.pred
+      )
+    )
+) {
+  stop(
+    "The saved Module 07 model returned invalid reload predictions.",
+    call. = FALSE
+  )
+}
+
+maximum_reload_difference <- max(
+  abs(
+    test_prediction$.pred -
+      saved_model_test_prediction$.pred
+  )
+)
+
+if (
+  !is.finite(maximum_reload_difference) ||
+    maximum_reload_difference > 1e-10
+) {
+  stop(
+    paste0(
+      "The saved Module 07 RDS changed predictions.\n",
+      "Maximum difference: ",
+      maximum_reload_difference
+    ),
+    call. = FALSE
+  )
+}
+
+
+# =============================================================================
+# FINAL OUTPUT VALIDATION
+# =============================================================================
+
+module_07_output_files <- c(
+  model = module_07_model_output,
+  recipe = module_07_recipe_output
+)
+
+missing_module_07_outputs <- module_07_output_files[
+  !file.exists(module_07_output_files)
+]
+
+if (length(missing_module_07_outputs) > 0L) {
+  stop(
+    paste0(
+      "Module 07 output file(s) are missing:\n",
+      paste(
+        missing_module_07_outputs,
         collapse = "\n"
       )
     ),
@@ -1253,21 +839,21 @@ if (length(missing_module_00_outputs) > 0L) {
   )
 }
 
-module_00_output_information <- file.info(
-  required_module_00_outputs
+module_07_output_information <- file.info(
+  module_07_output_files
 )
 
-empty_module_00_outputs <- required_module_00_outputs[
-  is.na(module_00_output_information$size) |
-    module_00_output_information$size <= 0
+empty_module_07_outputs <- module_07_output_files[
+  is.na(module_07_output_information$size) |
+    module_07_output_information$size <= 0
 ]
 
-if (length(empty_module_00_outputs) > 0L) {
+if (length(empty_module_07_outputs) > 0L) {
   stop(
     paste0(
-      "Module 00 output file(s) are empty:\n",
+      "Module 07 output file(s) are empty:\n",
       paste(
-        empty_module_00_outputs,
+        empty_module_07_outputs,
         collapse = "\n"
       )
     ),
@@ -1277,98 +863,80 @@ if (length(empty_module_00_outputs) > 0L) {
 
 
 # =============================================================================
-# FINAL CONFIGURATION SUMMARY
+# MODULE SUMMARY
 # =============================================================================
 
 message("")
 message("========================================")
-message("STAGE 3 CONFIGURATION COMPLETE")
+message("MODULE 07 COMPLETE")
 message("========================================")
 
 message(
-  "Model contract: PARSNIP MODEL_FIT RDS"
-)
-
-message(
-  "UBJ required: FALSE"
-)
-
-message(
-  "Prepared recipe required: TRUE"
-)
-
-message(
-  "Transaction converter required: TRUE"
-)
-
-message(
-  "Project root: ",
-  project_root
-)
-
-message(
-  "Reference data directory: ",
-  data_dir
-)
-
-message(
-  "Stage 1 directory: ",
-  stage1_dir
-)
-
-message(
-  "Stage 1 model RDS: ",
+  "Stage 1 model source: ",
   stage1_model_rds
 )
 
 message(
-  "Stage 1 prepared recipe RDS: ",
+  "Stage 1 recipe source: ",
   stage1_recipe_rds
 )
 
 message(
-  "Stage 1 transaction converter RDS: ",
-  stage1_transaction_converter
+  "Model output: ",
+  module_07_model_output
 )
 
 message(
-  "Output directory: ",
-  output_dir
+  "Recipe output: ",
+  module_07_recipe_output
 )
 
 message(
-  "RDS directory: ",
-  rds_dir
+  "Model wrapper class: ",
+  paste(
+    class(saved_model),
+    collapse = ", "
+  )
 )
 
 message(
-  "Validation directory: ",
-  validation_dir
+  "Internal booster class: ",
+  paste(
+    class(saved_model$fit),
+    collapse = ", "
+  )
 )
 
 message(
-  "Final output directory: ",
-  final_output_dir
+  "Recipe functional bake test: PASSED"
 )
 
 message(
-  "Reports directory: ",
-  reports_dir
+  "Direct RDS prediction test: PASSED"
 )
 
 message(
-  "Configuration RDS: ",
-  module_00_configuration_rds
+  "Saved RDS reload prediction test: PASSED"
 )
 
 message(
-  "Configuration JSON: ",
-  module_00_configuration_json
+  "x = record compatibility mapping applied: ",
+  ifelse(
+    x_compatibility_applied,
+    "YES",
+    "NO"
+  )
 )
 
 message(
-  "Success marker: ",
-  module_00_success_file
+  "Maximum reload prediction difference: ",
+  maximum_reload_difference
 )
 
-message("MODULE 00 COMPLETE")
+message(
+  "UBJ loaded or used: NO"
+)
+
+message(
+  "Stage 3 Module 08 may use RDS directly: YES"
+)
