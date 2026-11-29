@@ -1,8 +1,11 @@
-log_file = "/home/ec2-user/SageMaker/stage3-notebooks/stage3_validations/logs/stage3_validation_20261129_162144.log"
+import subprocess
 
-with open(log_file) as f:
-    lines = f.readlines()
+runner = "/home/ec2-user/SageMaker/stage3-notebooks/stage3_validations/code/run_validation_reports.R"
 
-for i, line in enumerate(lines):
-    if "DAILY VALIDATION" in line.upper() or "MODULE 09" in line.upper() or "ERROR" in line.upper():
-        print("".join(lines[max(0, i-3):i+8]))
+subprocess.run(
+    [
+        "/home/ec2-user/SageMaker/stage3-notebooks/stage3_validations/r-validation-env/bin/Rscript",
+        runner
+    ],
+    check=True
+)
