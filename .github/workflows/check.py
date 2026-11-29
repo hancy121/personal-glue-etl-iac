@@ -1,16 +1,6 @@
-import os
+work_dir = f"{base}/work/validation"
 
-base = "/home/ec2-user/SageMaker/stage3-notebooks/stage3_validations"
+print("Directory exists:", os.path.isdir(work_dir))
 
-paths = [
-    f"{base}/work/validation/daily_validation_result.rds",
-    f"{base}/work/daily_validation_result.rds",
-    f"{base}/input/daily_validation_result.rds",
-]
-
-for path in paths:
-    print(path)
-    print("Exists:", os.path.exists(path))
-    if os.path.exists(path):
-        print("Size:", os.path.getsize(path))
-    print("-" * 60)
+if os.path.isdir(work_dir):
+    print(os.listdir(work_dir))
