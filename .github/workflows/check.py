@@ -1,6 +1,5 @@
-work_dir = f"{base}/work/validation"
+import subprocess
 
-print("Directory exists:", os.path.isdir(work_dir))
+runner = "/home/ec2-user/SageMaker/stage3-notebooks/stage3_validations/code/run_validation_reports.R"
 
-if os.path.isdir(work_dir):
-    print(os.listdir(work_dir))
+# First inspect whether the daily module is actually being executed.
