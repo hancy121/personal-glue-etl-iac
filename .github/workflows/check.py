@@ -1,57 +1,24 @@
-import os
-import subprocess
+$PROD_MODEL = "C:\Users\13632717\OneDrive - Signet Jewelers\Desktop\temp\off....rds"
 
-validation_dir = (
-    "/home/ec2-user/SageMaker/stage3-notebooks/"
-    "stage3_validations/work_prod_model/validation"
-)
+$AWS_MODEL = "C:\Users\13632717\OneDrive - Signet Jewelers\Documents\Knowledge\Jeff Traffic Model\R\03_daily_missing_day\intermediate\off.....rds"
 
-daily_file = os.path.join(
-    validation_dir,
-    "daily_validation_result.rds"
-)
+Write-Host "`n========== PRODUCTION MODEL =========="
 
-# Check whether the RDS file exists
-if not os.path.exists(daily_file):
-    raise FileNotFoundError(f"RDS file not found: {daily_file}")
+Get-Item $PROD_MODEL | Select-Object FullName, Length, LastWriteTime
+Get-FileHash $PROD_MODEL -Algorithm SHA256
 
-r_code = r'''
-args <- commandArgs(trailingOnly = TRUE)
-daily_file <- args[1]
+Write-Host "`n========== AWS MODEL =========="
 
-daily_result <- readRDS(daily_file)
+Get-Item $AWS_MODEL | Select-Object FullName, Length, LastWriteTime
+Get-FileHash $AWS_MODEL -Algorithm SHA256
 
-cat("\n========== AVAILABLE FIELDS ==========\n")
-print(names(daily_result))
+Write-Host "`n========== COMPARISON =========="
 
-cat("\n========== LATEST PUBLISHABLE DATE ==========\n")
-str(daily_result$latest_publishable_date)
+$PROD_HASH = (Get-FileHash $PROD_MODEL -Algorithm SHA256).Hash
+$AWS_HASH = (Get-FileHash $AWS_MODEL -Algorithm SHA256).Hash
 
-cat("\n========== PIPELINE STATUS ==========\n")
-str(daily_result$pipeline_status)
-
-cat("\n========== DATE COMPLETENESS ==========\n")
-
-if (!is.null(daily_result$date_completeness)) {
-    print(head(daily_result$date_completeness, 20))
+if ($PROD_HASH -eq $AWS_HASH) {
+    Write-Host "Both files are IDENTICAL."
 } else {
-    cat("date_completeness is NULL\n")
+    Write-Host "The files are DIFFERENT."
 }
-
-cat("\n========== COMPLETE OBJECT STRUCTURE ==========\n")
-str(daily_result, max.level = 2)
-'''
-
-result = subprocess.run(
-    ["Rscript", "-e", r_code, daily_file],
-    capture_output=True,
-    text=True
-)
-
-print("RETURN CODE:", result.returncode)
-print("\n--- OUTPUT ---")
-print(result.stdout)
-
-if result.stderr:
-    print("\n--- ERRORS ---")
-    print(result.stderr)
