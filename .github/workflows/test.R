@@ -10,7 +10,7 @@ options(
 )
 
 MONTHLY_MODEL_ACCURACY_VERSION <-
-  "MONTHLY_MODEL_ACCURACY_V7"
+  "MONTHLY_MODEL_ACCURACY_V8"
 
 # =============================================================================
 # REQUIRED PACKAGES
@@ -1244,6 +1244,21 @@ if (nrow(accuracy_data) == 0L) {
     call. = FALSE
   )
 }
+
+# Track which reporting-month dates have eligible actual rows for evaluation.
+# These vectors are also written into the result object below.
+received_accuracy_dates <- sort(
+  unique(
+    as.IDate(
+      accuracy_data$trans_date
+    )
+  )
+)
+
+unevaluated_month_dates <- setdiff(
+  as.IDate(expected_month_dates),
+  received_accuracy_dates
+)
 
 # =============================================================================
 # GENERATE FRESH PREDICTIONS
