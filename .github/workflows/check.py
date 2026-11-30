@@ -1,5 +1,8 @@
 conda run -n R Rscript -e 'd <- read.csv("reports/stage4_monthly_traffic_validation.csv"); print(d[d$actual_rows == 0, c("brand","month","actual_rows","predicted_rows","complete_zero_rows","missing_store_days")], row.names=FALSE)'
 
+
+
+
 cd ~/SageMaker/stage4-notebooks/stage4_validations
 
 cat > scripts/04_model_accuracy.R <<'EOF'
@@ -188,3 +191,16 @@ print(accuracy_report)
 
 message("Monthly model accuracy validation completed.")
 EOF
+
+
+
+
+
+
+
+
+wc -l scripts/04_model_accuracy.R
+
+ls -lh data/input/stage4_holdout_predictions.csv
+
+conda run -n R Rscript scripts/04_model_accuracy.R
