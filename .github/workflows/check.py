@@ -1,11 +1,7 @@
 cd ~/SageMaker/stage4-notebooks
 
+find data/stage2_output -maxdepth 4 -type f
 
-find data -type f -iname "*holdout*"
+find data/stage2_output -type f -iname "*test*"
 
-
-find data -type f -iname "*prediction*"
-
-
-find data -type f -iname "*validation*"
-
+find data/stage2_output -type f -iname "*pred*"
