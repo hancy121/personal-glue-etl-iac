@@ -1,7 +1,3 @@
-sed -i 's|stage4_output_dir <- file.path(input_dir, "stage4_output")|stage4_output_dir <- file.path(project_root, "data", "previous_output")|' stage4_validations/scripts/00_validation_config.R
+cd ~/SageMaker/stage4-notebooks
 
-grep -n "stage4_output_dir" stage4_validations/scripts/00_validation_config.R
-
-cd ~/SageMaker/stage4-notebooks/stage4_validations
-
-conda run -n R Rscript scripts/03_monthly_traffic.R
+conda run -n R Rscript -e 'd <- read.csv("data/previous_output/traff_tbl_complete_missing_imputed_merch_pos_3_21_w_FY25.csv"); print(table(d$complete_day_status, useNA="ifany"))'
