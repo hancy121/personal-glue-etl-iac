@@ -1,9 +1,10 @@
+sed -i '/"readr",/d' scripts/00_validation_config.R
+
 R_SCRIPT="$HOME/SageMaker/stage3-notebooks/stage3_validations/r-validation-env/bin/Rscript"
 
-"$R_SCRIPT" -e 'install.packages("readr", repos="https://cloud.r-project.org")'
-
-
 "$R_SCRIPT" -e "source('scripts/00_validation_config.R'); cat('STAGE 4 CONFIGURATION LOADED SUCCESSFULLY\n')"
+
+
 
 
 
