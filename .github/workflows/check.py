@@ -1,6 +1,6 @@
 # =============================================================================
-# STAGE 4: SETUP AND DATA IMPORT
-# MODULE 01
+# STAGE 4: FEATURE ENGINEERING FOR IMPUTED TRAFFIC SCORING
+# MODULE 02
 # =============================================================================
 
 source(
@@ -8,277 +8,243 @@ source(
   local = TRUE
 )
 
-message("MODULE 01 STARTED")
+message("MODULE 02 STARTED")
 
 
 # =============================================================================
-# HELPER FUNCTIONS
+# SAFE HOLIDAY CLASSIFICATION
 # =============================================================================
 
-parse_calendar_date <- function(
-  values,
-  column_name
+create_safe_holiday <- function(
+  date_values
 ) {
 
-  if (inherits(values, "Date")) {
-    parsed_date <- base::as.Date(values)
-  } else if (
-    inherits(
-      values,
-      c("POSIXct", "POSIXlt")
-    )
-  ) {
-    parsed_date <- base::as.Date(values)
-  } else {
-    raw_values <- trimws(
-      as.character(values)
-    )
-
-    raw_values[
-      raw_values %in% c(
-        "",
-        "NA",
-        "N/A",
-        "NULL",
-        "null",
-        "NaN"
-      )
-    ] <- NA_character_
-
-    parsed_datetime <- suppressWarnings(
-      lubridate::ymd_hms(
-        raw_values,
-        quiet = TRUE,
-        tz = "UTC"
-      )
-    )
-
-    parsed_date <- base::as.Date(
-      parsed_datetime
-    )
-
-    date_only_fallback <- suppressWarnings(
-      lubridate::ymd(
-        raw_values,
-        quiet = TRUE
-      )
-    )
-
-    parsed_date <- dplyr::coalesce(
-      parsed_date,
-      base::as.Date(date_only_fallback)
-    )
-  }
-
-  invalid_rows <- which(
-    !is.na(values) &
-      is.na(parsed_date)
-  )
-
-  if (length(invalid_rows) > 0L) {
-    invalid_examples <- head(
-      unique(
-        as.character(
-          values[invalid_rows]
-        )
-      ),
-      20L
-    )
-
+  if (!inherits(date_values, "Date")) {
     stop(
       paste0(
-        "Module 01 could not parse ",
-        column_name,
-        ".\n",
-        "Invalid row count: ",
-        format(
-          length(invalid_rows),
-          big.mark = ",",
-          scientific = FALSE
-        ),
-        "\nExample invalid values:\n",
+        "trans_date must have class Date. Found: ",
         paste(
-          invalid_examples,
-          collapse = "\n"
+          class(date_values),
+          collapse = ", "
         )
       ),
       call. = FALSE
     )
   }
 
-  parsed_date
+  if (length(date_values) == 0L) {
+    stop(
+      "Cannot create holiday feature for zero rows.",
+      call. = FALSE
+    )
+  }
+
+  if (any(is.na(date_values))) {
+    stop(
+      paste0(
+        "Cannot create holiday feature because ",
+        sum(is.na(date_values)),
+        " trans_date values are missing."
+      ),
+      call. = FALSE
+    )
+  }
+
+  distinct_dates <- sort(
+    unique(date_values)
+  )
+
+  holiday_lookup <- vapply(
+    seq_along(distinct_dates),
+    function(index) {
+      current_date <- distinct_dates[index]
+
+      if (
+        isTRUE(
+          tis::isHoliday(current_date)
+        )
+      ) {
+        "HOLIDAY"
+      } else {
+        "NON_HOLIDAY"
+      }
+    },
+    character(1)
+  )
+
+  names(holiday_lookup) <- format(
+    distinct_dates,
+    "%Y-%m-%d"
+  )
+
+  holiday_values <- unname(
+    holiday_lookup[
+      format(
+        date_values,
+        "%Y-%m-%d"
+      )
+    ]
+  )
+
+  if (any(is.na(holiday_values))) {
+    stop(
+      "Holiday assignment produced missing values.",
+      call. = FALSE
+    )
+  }
+
+  holiday_values
 }
 
 
 # =============================================================================
-# INCREMENTAL UPDATE PREAMBLE
+# ENSURE WEEKDAY COLUMNS EXIST
 # =============================================================================
 
-message("Loading previous production timestamp.")
-
-timestamp_last_run <- readRDS(
-  previous_timestamp_file
-)
-
-if (
-  format(
-    timestamp_last_run,
-    "%H:%M:%S"
-  ) < "08:30:00"
+ensure_weekday_columns <- function(
+  wide_data
 ) {
 
-  previous_traffic_update <- readr::read_csv(
-    previous_imputed_output_file,
-    col_types = readr::cols(
-      trans_date = readr::col_date(
-        format = "%Y-%m-%d"
-      )
-    ),
-    show_col_types = FALSE
-  )
-
-} else {
-
-  previous_traffic_update <- readr::read_csv(
-    previous_imputed_output_file,
-    col_types = readr::cols(
-      trans_date = readr::col_date(
-        format = "%Y-%m-%d"
-      )
-    ),
-    show_col_types = FALSE
-  ) %>%
-    filter(
-      trans_date <
-        base::as.Date(timestamp_last_run)
+  for (day_number in 1:7) {
+    column_name <- paste0(
+      "x",
+      day_number
     )
+
+    if (!column_name %in% names(wide_data)) {
+      wide_data[[column_name]] <- NA_real_
+    }
+  }
+
+  wide_data
 }
 
 
 # =============================================================================
-# PREVIOUS OFFICIAL CDS TRAFFIC
+# LOAD MODULE 01 OUTPUTS
 # =============================================================================
 
-cds_traffic_prev <- readr::read_csv(
-  previous_cds_traffic_file,
-  col_types = readr::cols(
-    source = readr::col_skip(),
-    store_num = readr::col_skip(),
-    trans_date = readr::col_date(
-      format = "%Y-%m-%d"
-    ),
-    complete_day_status = readr::col_skip(),
-    store_group = readr::col_skip()
-  ),
-  show_col_types = FALSE
+full_traffic_history <- readRDS(
+  file.path(
+    rds_dir,
+    "full_traffic_history.rds"
+  )
 )
 
-previous_traffic_update <- previous_traffic_update %>%
-  distinct() %>%
-  inner_join(
-    cds_traffic_prev %>%
-      rename(
-        traffic_official = traffic
-      ) %>%
-      distinct(),
-    by = c(
-      "ssc_store_number",
-      "trans_date"
-    )
-  ) %>%
-  mutate(
-    traffic_out = traffic_official
+location_tbl <- readRDS(
+  file.path(
+    rds_dir,
+    "location_tbl.rds"
   )
+)
 
-rm(cds_traffic_prev)
-gc()
+time_dimension_tbl <- readRDS(
+  file.path(
+    rds_dir,
+    "time_dimension_tbl.rds"
+  )
+)
+
+transactions <- readRDS(
+  file.path(
+    rds_dir,
+    "transactions.rds"
+  )
+)
+
+sales <- readRDS(
+  file.path(
+    rds_dir,
+    "sales.rds"
+  )
+)
+
+no_traff_locs_tbl <- readRDS(
+  file.path(
+    rds_dir,
+    "no_traff_locs_tbl.rds"
+  )
+)
+
+traff_tbl_all_w_missing <- readRDS(
+  file.path(
+    rds_dir,
+    "traff_tbl_all_w_missing.rds"
+  )
+)
+
+transaction_converter <- readRDS(
+  file.path(
+    rds_dir,
+    "transaction_converter.rds"
+  )
+)
+
+transactions_master <- readRDS(
+  file.path(
+    rds_dir,
+    "transactions_master.rds"
+  )
+)
 
 
 # =============================================================================
-# TRAFFIC HISTORY
+# VALIDATE REQUIRED INPUTS
 # =============================================================================
 
-full_traffic_history <- readr::read_csv(
-  full_traffic_history_file,
-  col_types = readr::cols(
-    Date = readr::col_date(
-      format = "%Y-%m-%d"
-    )
-  ),
-  show_col_types = FALSE
-) %>%
-  distinct()
+stopifnot(
+  is.data.frame(full_traffic_history),
+  is.data.frame(location_tbl),
+  is.data.frame(time_dimension_tbl),
+  is.data.frame(transactions),
+  is.data.frame(sales),
+  is.data.frame(no_traff_locs_tbl),
+  is.data.frame(traff_tbl_all_w_missing),
+  is.data.frame(transaction_converter),
+  is.data.frame(transactions_master),
+  nrow(time_dimension_tbl) > 0,
+  nrow(no_traff_locs_tbl) > 0,
+  nrow(traff_tbl_all_w_missing) > 0
+)
 
-full_traffic_history <- full_traffic_history %>%
-  group_by(
-    Location,
-    Date
-  ) %>%
-  summarize(
-    Traffic_In = sum(Traffic_In),
-    Traffic_Out = sum(Traffic_Out),
-    Sales__USD_ = sum(Sales__USD_),
-    Sales_Transactions = sum(Sales_Transactions),
-    .groups = "drop"
+if (!inherits(time_dimension_tbl$trans_date, "Date")) {
+  stop(
+    "Module 01 calendar trans_date is not a Date.",
+    call. = FALSE
   )
+}
 
-full_traffic_history <- full_traffic_history %>%
-  janitor::clean_names() %>%
-  mutate(
-    store = stringr::str_replace_all(
-      location,
-      "([A-Z])",
-      ""
-    ) %>%
-      as.numeric() %>%
-      as.character(),
-    source = ifelse(
-      grepl("Z", location),
-      "D.",
-      "A."
+if (any(is.na(time_dimension_tbl$trans_date))) {
+  stop(
+    paste0(
+      "Module 01 calendar contains ",
+      sum(is.na(time_dimension_tbl$trans_date)),
+      " missing trans_date values."
     ),
-    ssc_store_number = stringr::str_c(
-      source,
-      store,
-      sep = ""
-    )
+    call. = FALSE
+  )
+}
+
+
+# =============================================================================
+# FULL CALENDAR FOR NON-TRAFFIC LOCATIONS
+# =============================================================================
+
+traff_tbl_all <- no_traff_locs_tbl %>%
+  mutate(
+    x = 1L
+  ) %>%
+  inner_join(
+    time_dimension_tbl %>%
+      mutate(
+        x = 1L
+      ),
+    by = "x",
+    relationship = "many-to-many"
   ) %>%
   select(
-    ssc_store_number,
-    everything()
+    -x
   ) %>%
-  filter(
-    !is.na(location)
-  )
-
-full_traffic_history <- full_traffic_history %>%
-  group_by(
-    ssc_store_number,
-    date
-  ) %>%
-  summarize(
-    traffic_in = sum(traffic_in),
-    traffic_out = sum(traffic_out),
-    sales_usd = sum(sales_usd),
-    sales_transactions = sum(sales_transactions),
-    .groups = "drop"
-  )
-
-
-# =============================================================================
-# LOCATION DATA
-# =============================================================================
-
-location_tbl <- readr::read_csv(
-  location_file,
-  show_col_types = FALSE
-) %>%
-  janitor::clean_names() %>%
-  rename(
-    ssc_store_number = signet_store_no
-  )
-
-location_tbl <- location_tbl %>%
   mutate(
     store_open_date = base::as.Date(
       store_open_date
@@ -286,577 +252,725 @@ location_tbl <- location_tbl %>%
     store_close_date = base::as.Date(
       store_close_date
     ),
-    store_close_date = dplyr::case_when(
-      ssc_store_number == "A.2498" ~
-        base::Sys.Date(),
-      ssc_store_number == "A.2534" ~
-        base::Sys.Date(),
-      TRUE ~ store_close_date
+    close_date_w_fill = dplyr::coalesce(
+      store_close_date,
+      base::Sys.Date()
     )
-  )
-
-
-# =============================================================================
-# CALENDAR DATA
-# =============================================================================
-#
-# Production reads trans_date as character and then parses it.
-# The source can contain either:
-#   2026-11-23 00:00:00
-# or:
-#   2026-11-23
-#
-# First attempt ymd_hms(), then fall back to ymd().
-# =============================================================================
-
-time_dimension_tbl <- readr::read_csv(
-  calendar_file,
-  col_types = readr::cols(
-    trans_date = readr::col_character(),
-    year_begin = readr::col_character(),
-    year_end = readr::col_character(),
-    season_begin = readr::col_character(),
-    season_end = readr::col_character(),
-    quarter_begin = readr::col_character(),
-    quarter_end = readr::col_character(),
-    period_begin = readr::col_character(),
-    period_end = readr::col_character(),
-    week_begin = readr::col_character(),
-    week_end = readr::col_character(),
-    comp_date = readr::col_character(),
-    last_week_begin = readr::col_character(),
-    last_week_end = readr::col_character(),
-    last_comp_date = readr::col_character(),
-    last_two_comp_date = readr::col_character(),
-    .default = readr::col_guess()
-  ),
-  show_col_types = FALSE
-) %>%
-  janitor::clean_names()
-
-if (!"trans_date" %in% names(time_dimension_tbl)) {
-  stop(
-    "Calendar input is missing trans_date.",
-    call. = FALSE
-  )
-}
-
-raw_calendar_rows <- nrow(
-  time_dimension_tbl
-)
-
-raw_calendar_populated_dates <- sum(
-  !is.na(time_dimension_tbl$trans_date) &
-    trimws(time_dimension_tbl$trans_date) != ""
-)
-
-if (raw_calendar_populated_dates == 0L) {
-  stop(
-    paste0(
-      "The source calendar contains no populated trans_date values: ",
-      calendar_file
-    ),
-    call. = FALSE
-  )
-}
-
-time_dimension_tbl <- time_dimension_tbl %>%
-  filter(
-    fiscal_year >= 2017
   ) %>%
-  select(
-    trans_date,
-    fiscal_year,
-    fiscal_season,
-    fiscal_quarter,
-    fiscal_month,
-    fiscal_week,
-    fiscal_day,
-    comp_date,
-    last_comp_date,
-    last_two_comp_date
-  ) %>%
-  mutate(
-    trans_date = parse_calendar_date(
-      trans_date,
-      "time_dimension_tbl$trans_date"
-    ),
-    comp_date = parse_calendar_date(
-      comp_date,
-      "time_dimension_tbl$comp_date"
-    ),
-    last_comp_date = parse_calendar_date(
-      last_comp_date,
-      "time_dimension_tbl$last_comp_date"
-    ),
-    last_two_comp_date = parse_calendar_date(
-      last_two_comp_date,
-      "time_dimension_tbl$last_two_comp_date"
+  left_join(
+    sales,
+    join_by(
+      ssc_store_number,
+      trans_date
     )
-  )
-
-if (nrow(time_dimension_tbl) == 0L) {
-  stop(
-    "Calendar has no rows after fiscal_year >= 2017.",
-    call. = FALSE
-  )
-}
-
-if (all(is.na(time_dimension_tbl$trans_date))) {
-  stop(
-    "All calendar trans_date values are missing after conversion.",
-    call. = FALSE
-  )
-}
-
-missing_calendar_dates <- sum(
-  is.na(time_dimension_tbl$trans_date)
-)
-
-if (missing_calendar_dates > 0L) {
-  stop(
-    paste0(
-      "Calendar contains ",
-      missing_calendar_dates,
-      " missing trans_date values after conversion."
-    ),
-    call. = FALSE
-  )
-}
-
-duplicate_calendar_dates <- time_dimension_tbl %>%
-  count(
-    trans_date,
-    name = "calendar_row_count"
+  ) %>%
+  left_join(
+    transactions,
+    join_by(
+      ssc_store_number,
+      trans_date
+    )
+  ) %>%
+  left_join(
+    full_traffic_history %>%
+      rename(
+        trans_date = date
+      ),
+    join_by(
+      ssc_store_number,
+      trans_date
+    )
+  ) %>%
+  arrange(
+    ssc_store_number,
+    trans_date
   ) %>%
   filter(
-    calendar_row_count > 1L
-  )
-
-if (nrow(duplicate_calendar_dates) > 0L) {
-  stop(
-    paste0(
-      "Calendar contains ",
-      nrow(duplicate_calendar_dates),
-      " duplicate business dates."
-    ),
-    call. = FALSE
-  )
-}
-
-message("---------------------------------------")
-message("CALENDAR VALIDATION PASSED")
-message("---------------------------------------")
-
-message(
-  "Raw calendar rows: ",
-  format(
-    raw_calendar_rows,
-    big.mark = ",",
-    scientific = FALSE
-  )
-)
-
-message(
-  "Selected calendar rows: ",
-  format(
-    nrow(time_dimension_tbl),
-    big.mark = ",",
-    scientific = FALSE
-  )
-)
-
-message(
-  "Calendar date range: ",
-  format(
-    min(time_dimension_tbl$trans_date),
-    "%Y-%m-%d"
-  ),
-  " through ",
-  format(
-    max(time_dimension_tbl$trans_date),
-    "%Y-%m-%d"
-  )
-)
-
-message(
-  "Missing calendar dates: ",
-  missing_calendar_dates
-)
-
-
-# =============================================================================
-# TRANSACTIONS AND SALES
-# =============================================================================
-
-sales_transactions_raw <- readr::read_csv(
-  merch_positive_file,
-  show_col_types = FALSE
-) %>%
-  janitor::clean_names()
-
-transactions <- sales_transactions_raw %>%
-  mutate(
-    ssc_store_number = stringr::str_c(
-      source,
-      store_num,
-      sep = "."
+    trans_date >= store_open_date,
+    trans_date <= close_date_w_fill,
+    trans_date >= base::as.Date(
+      "2017-01-01"
     )
-  ) %>%
-  select(
-    -source,
-    -store_num,
-    -line_item_total
-  )
-
-sales <- sales_transactions_raw %>%
-  mutate(
-    ssc_store_number = stringr::str_c(
-      source,
-      store_num,
-      sep = "."
-    )
-  ) %>%
-  rename(
-    sales = line_item_total
-  ) %>%
-  select(
-    -source,
-    -store_num,
-    -transactions_cnt
-  )
-
-rm(sales_transactions_raw)
-gc()
-
-
-# =============================================================================
-# MERCH NET SALES
-# =============================================================================
-
-merch_net_sales <- readr::read_csv(
-  merch_net_file,
-  show_col_types = FALSE
-) %>%
-  janitor::clean_names() %>%
-  mutate(
-    ssc_store_number = stringr::str_c(
-      source,
-      store_num,
-      sep = "."
-    )
-  ) %>%
-  rename(
-    sales = line_item_total
-  ) %>%
-  select(
-    -source,
-    -store_num
-  ) %>%
-  rename(
-    merch_sales = sales,
-    merch_transactions_cnt = transactions_cnt
-  )
-
-
-# =============================================================================
-# LOCATIONS WITH TRAFFIC
-# =============================================================================
-
-stores_lost_counters <- c(
-  "D.3701",
-  "A.246",
-  "D.1047",
-  "D.3720",
-  "D.40",
-  "A.2860",
-  "A.1194",
-  "D.2794",
-  "D.1512",
-  "D.454",
-  "D.1684",
-  "A.670",
-  "A.1077",
-  "D.1668",
-  "D.2810",
-  "D.1014",
-  "D.1896",
-  "A.1059",
-  "D.928",
-  "A.1237"
-)
-
-`%!in%` <- function(x, table) {
-  !(x %in% table)
-}
-
-traff_locs_tbl <- full_traffic_history %>%
-  filter(
-    traffic_out > 0
-  ) %>%
-  group_by(
-    ssc_store_number
-  ) %>%
-  summarize(
-    min_date = min(date),
-    max_date = max(date),
-    .groups = "drop"
   ) %>%
   left_join(
     location_tbl %>%
       select(
         ssc_store_number,
-        channel,
-        sub_channel,
         banner,
-        layout,
-        store_open_date,
-        store_close_date
+        channel
       ),
-    by = "ssc_store_number"
-  ) %>%
-  filter(
-    ssc_store_number %!in%
-      stores_lost_counters
-  )
-
-
-# =============================================================================
-# LOCATIONS WITHOUT TRAFFIC
-# =============================================================================
-
-no_traff_locs_tbl <- location_tbl %>%
-  anti_join(
-    traff_locs_tbl,
-    by = join_by(
-      ssc_store_number
+    by = "ssc_store_number",
+    suffix = c(
+      "",
+      ".loc"
     )
   ) %>%
-  filter(
-    location_type == "S",
-    source == "A" |
-      source == "D",
-    banner == "KAY" |
-      banner == "JARED" |
-      banner == "ZALES",
-    !is.na(channel),
-    channel != "ECOMMERCE"
-  ) %>%
-  filter(
-    ssc_store_number != "A.1"
+  mutate(
+    banner = dplyr::coalesce(
+      banner,
+      banner.loc
+    ),
+    channel = dplyr::coalesce(
+      channel,
+      channel.loc
+    )
   ) %>%
   select(
-    ssc_store_number,
-    channel,
-    sub_channel,
+    -banner.loc,
+    -channel.loc
+  ) %>%
+  left_join(
+    transaction_converter %>%
+      select(
+        -sales_transactions,
+        -transactions_cnt
+      ),
+    by = c(
+      "banner",
+      "channel"
+    )
+  ) %>%
+  mutate(
+    transactions_cnt = ifelse(
+      is.na(transactions_cnt) |
+        transactions_cnt == 0,
+      0,
+      transactions_cnt
+    ),
+    day_of_week = lubridate::wday(
+      trans_date
+    ),
+    transactions_cnt = ifelse(
+      is.na(transactions_cnt),
+      0,
+      transactions_cnt
+    )
+  ) %>%
+  group_by(
+    ssc_store_number
+  ) %>%
+  mutate(
+    lag7_trans = lag(
+      transactions_cnt,
+      7
+    ),
+    lag7_zero_ind_trans = ifelse(
+      is.na(lag7_trans) |
+        lag7_trans == 0,
+      "lag7_zero",
+      "non_zero"
+    )
+  ) %>%
+  ungroup() %>%
+  arrange(
     banner,
-    layout,
-    store_open_date,
-    store_close_date
+    channel,
+    ssc_store_number,
+    trans_date
+  ) %>%
+  group_by(
+    banner,
+    channel,
+    trans_date
+  ) %>%
+  mutate(
+    avg_trans_date = mean(
+      transactions_cnt
+    )
+  ) %>%
+  ungroup() %>%
+  arrange(
+    ssc_store_number,
+    trans_date
+  ) %>%
+  mutate(
+    record = row_number()
+  ) %>%
+  select(
+    record,
+    everything()
+  )
+
+if (nrow(traff_tbl_all) == 0L) {
+  stop(
+    "Store-calendar feature construction produced zero rows.",
+    call. = FALSE
+  )
+}
+
+
+# =============================================================================
+# HOLIDAY AND ORIGINAL TRANSACTION FEATURES
+# =============================================================================
+
+holiday_values <- create_safe_holiday(
+  traff_tbl_all$trans_date
+)
+
+traff_tbl_all <- traff_tbl_all %>%
+  mutate(
+    holiday = holiday_values,
+    lag7_trans = ifelse(
+      is.na(lag7_trans) |
+        lag7_trans == 0,
+      lag(
+        avg_trans_date,
+        7
+      ),
+      lag7_trans
+    ),
+    complete_day_status = "imputed",
+    transactions_cnt = ifelse(
+      transactions_cnt < 0,
+      round(
+        sales_transactions *
+          trans_ratio
+      ),
+      transactions_cnt
+    )
+  )
+
+message(
+  "Holiday rows: ",
+  sum(
+    traff_tbl_all$holiday == "HOLIDAY"
+  )
+)
+
+message(
+  "Non-holiday rows: ",
+  sum(
+    traff_tbl_all$holiday == "NON_HOLIDAY"
+  )
+)
+
+rm(holiday_values)
+rm(full_traffic_history)
+gc()
+
+
+# =============================================================================
+# NON-COUNTER AVERAGE TRANSACTIONS BY DAY OF WEEK
+# =============================================================================
+
+avg_trans_dow_wide <- traff_tbl_all %>%
+  group_by(
+    ssc_store_number,
+    fiscal_year,
+    fiscal_month,
+    day_of_week
+  ) %>%
+  summarize(
+    transactions_cnt = sum(
+      transactions_cnt
+    ),
+    fisc_wk = min(
+      fiscal_week
+    ),
+    .groups = "drop"
+  ) %>%
+  arrange(
+    ssc_store_number,
+    fiscal_year,
+    fisc_wk
+  ) %>%
+  pivot_wider(
+    names_from = day_of_week,
+    values_from = transactions_cnt
+  ) %>%
+  janitor::clean_names() %>%
+  ensure_weekday_columns()
+
+avg_trans_dow_tbl <- avg_trans_dow_wide %>%
+  group_by(
+    ssc_store_number
+  ) %>%
+  mutate(
+    `1` = (
+      lag(x1, 3) +
+        lag(x1, 4) +
+        lag(x1, 5) +
+        lag(x1, 6) +
+        lag(x1, 7) +
+        lag(x1, 8)
+    ) / 6,
+    `2` = (
+      lag(x2, 3) +
+        lag(x2, 4) +
+        lag(x2, 5) +
+        lag(x2, 6) +
+        lag(x2, 7) +
+        lag(x2, 8)
+    ) / 6,
+    `3` = (
+      lag(x3, 3) +
+        lag(x3, 4) +
+        lag(x3, 5) +
+        lag(x3, 6) +
+        lag(x3, 7) +
+        lag(x3, 8)
+    ) / 6,
+    `4` = (
+      lag(x4, 3) +
+        lag(x4, 4) +
+        lag(x4, 5) +
+        lag(x4, 6) +
+        lag(x4, 7) +
+        lag(x4, 8)
+    ) / 6,
+    `5` = (
+      lag(x5, 3) +
+        lag(x5, 4) +
+        lag(x5, 5) +
+        lag(x5, 6) +
+        lag(x5, 7) +
+        lag(x5, 8)
+    ) / 6,
+    `6` = (
+      lag(x6, 3) +
+        lag(x6, 4) +
+        lag(x6, 5) +
+        lag(x6, 6) +
+        lag(x6, 7) +
+        lag(x6, 8)
+    ) / 6,
+    `7` = (
+      lag(x7, 3) +
+        lag(x7, 4) +
+        lag(x7, 5) +
+        lag(x7, 6) +
+        lag(x7, 7) +
+        lag(x7, 8)
+    ) / 6
+  ) %>%
+  ungroup() %>%
+  select(
+    -x1,
+    -x2,
+    -x3,
+    -x4,
+    -x5,
+    -x6,
+    -x7
+  ) %>%
+  pivot_longer(
+    cols = c(
+      `1`,
+      `2`,
+      `3`,
+      `4`,
+      `5`,
+      `6`,
+      `7`
+    ),
+    names_to = "day_of_week"
+  ) %>%
+  mutate(
+    day_of_week = as.numeric(
+      day_of_week
+    )
+  ) %>%
+  group_by(
+    ssc_store_number,
+    fiscal_year,
+    fiscal_month
+  ) %>%
+  mutate(
+    total = sum(value),
+    avg_trans_dow = value /
+      total *
+      100
+  ) %>%
+  select(
+    -value,
+    -total,
+    -fisc_wk
+  ) %>%
+  distinct()
+
+rm(avg_trans_dow_wide)
+
+traff_tbl_all <- traff_tbl_all %>%
+  left_join(
+    avg_trans_dow_tbl,
+    by = c(
+      "ssc_store_number",
+      "fiscal_year",
+      "fiscal_month",
+      "day_of_week"
+    )
+  )
+
+numeric_cols <- sapply(
+  traff_tbl_all,
+  is.numeric
+)
+
+traff_tbl_all[numeric_cols][
+  is.na(
+    traff_tbl_all[numeric_cols]
+  )
+] <- 0
+
+traff_tbl_all <- traff_tbl_all %>%
+  filter(
+    fiscal_year >= 2020
   )
 
 
 # =============================================================================
-# STAGE 3 TRAFFIC WITH MISSING DAYS
+# REWORK TRAFFIC-COUNTER DATASET
 # =============================================================================
 
-traff_tbl_all_w_missing <- readr::read_csv(
-  missing_days_input_file,
-  col_types = readr::cols(
-    min_date = readr::col_date(
-      format = "%Y-%m-%d"
+rm(
+  transactions,
+  sales,
+  time_dimension_tbl
+)
+
+gc()
+
+avg_trans_dow_tc_wide <- traff_tbl_all_w_missing %>%
+  group_by(
+    ssc_store_number,
+    fiscal_year,
+    fiscal_month,
+    day_of_week
+  ) %>%
+  summarize(
+    transactions_cnt = sum(
+      transactions_cnt
     ),
-    max_date = readr::col_date(
-      format = "%Y-%m-%d"
+    fisc_wk = min(
+      fiscal_week
     ),
-    store_open_date = readr::col_date(
-      format = "%Y-%m-%d"
+    .groups = "drop"
+  ) %>%
+  arrange(
+    ssc_store_number,
+    fiscal_year,
+    fisc_wk
+  ) %>%
+  pivot_wider(
+    names_from = day_of_week,
+    values_from = transactions_cnt
+  ) %>%
+  janitor::clean_names() %>%
+  ensure_weekday_columns()
+
+avg_trans_dow_tc_locs_tbl <- avg_trans_dow_tc_wide %>%
+  group_by(
+    ssc_store_number
+  ) %>%
+  mutate(
+    `1` = (
+      lag(x1, 3) +
+        lag(x1, 4) +
+        lag(x1, 5) +
+        lag(x1, 6) +
+        lag(x1, 7) +
+        lag(x1, 8)
+    ) / 6,
+    `2` = (
+      lag(x2, 3) +
+        lag(x2, 4) +
+        lag(x2, 5) +
+        lag(x2, 6) +
+        lag(x2, 7) +
+        lag(x2, 8)
+    ) / 6,
+    `3` = (
+      lag(x3, 3) +
+        lag(x3, 4) +
+        lag(x3, 5) +
+        lag(x3, 6) +
+        lag(x3, 7) +
+        lag(x3, 8)
+    ) / 6,
+    `4` = (
+      lag(x4, 3) +
+        lag(x4, 4) +
+        lag(x4, 5) +
+        lag(x4, 6) +
+        lag(x4, 7) +
+        lag(x4, 8)
+    ) / 6,
+    `5` = (
+      lag(x5, 3) +
+        lag(x5, 4) +
+        lag(x5, 5) +
+        lag(x5, 6) +
+        lag(x5, 7) +
+        lag(x5, 8)
+    ) / 6,
+    `6` = (
+      lag(x6, 3) +
+        lag(x6, 4) +
+        lag(x6, 5) +
+        lag(x6, 6) +
+        lag(x6, 7) +
+        lag(x6, 8)
+    ) / 6,
+    `7` = (
+      lag(x7, 3) +
+        lag(x7, 4) +
+        lag(x7, 5) +
+        lag(x7, 6) +
+        lag(x7, 7) +
+        lag(x7, 8)
+    ) / 6
+  ) %>%
+  ungroup() %>%
+  select(
+    -x1,
+    -x2,
+    -x3,
+    -x4,
+    -x5,
+    -x6,
+    -x7
+  ) %>%
+  pivot_longer(
+    cols = c(
+      `1`,
+      `2`,
+      `3`,
+      `4`,
+      `5`,
+      `6`,
+      `7`
     ),
-    trans_date = readr::col_date(
-      format = "%Y-%m-%d"
-    ),
-    comp_date = readr::col_date(
-      format = "%Y%m%d"
-    ),
-    last_comp_date = readr::col_date(
-      format = "%Y%m%d"
-    ),
-    last_two_comp_date = readr::col_date(
-      format = "%Y%m%d"
+    names_to = "day_of_week"
+  ) %>%
+  mutate(
+    day_of_week = as.numeric(
+      day_of_week
     )
-  ),
-  show_col_types = FALSE
+  ) %>%
+  group_by(
+    ssc_store_number,
+    fiscal_year,
+    fiscal_month
+  ) %>%
+  mutate(
+    total = sum(value),
+    avg_trans_dow = value /
+      total *
+      100
+  ) %>%
+  select(
+    -value,
+    -total,
+    -fisc_wk
+  ) %>%
+  distinct()
+
+rm(avg_trans_dow_tc_wide)
+
+
+# =============================================================================
+# CREATE COUNTER TRANSACTION FEATURE DATASET
+# =============================================================================
+
+traff_tbl_all_w_missing_trans <- traff_tbl_all_w_missing %>%
+  select(
+    -any_of(
+      c(
+        "min_date",
+        "max_date",
+        "avg_traffic_dow",
+        "avg_traffic_date",
+        "lag7_traff"
+      )
+    )
+  ) %>%
+  rename(
+    lag7_zero_ind_trans =
+      lag7_zero_ind
+  ) %>%
+  group_by(
+    ssc_store_number
+  ) %>%
+  mutate(
+    lag7_trans = lag(
+      transactions_cnt,
+      7
+    )
+  ) %>%
+  ungroup() %>%
+  left_join(
+    avg_trans_dow_tc_locs_tbl,
+    by = c(
+      "ssc_store_number",
+      "fiscal_year",
+      "fiscal_month",
+      "day_of_week"
+    )
+  ) %>%
+  arrange(
+    banner,
+    channel,
+    ssc_store_number,
+    trans_date
+  ) %>%
+  group_by(
+    banner,
+    channel,
+    trans_date
+  ) %>%
+  mutate(
+    avg_trans_date = mean(
+      transactions_cnt
+    )
+  ) %>%
+  ungroup()
+
+numeric_cols <- sapply(
+  traff_tbl_all_w_missing_trans,
+  is.numeric
 )
 
-if ("...1" %in% names(traff_tbl_all_w_missing)) {
-  traff_tbl_all_w_missing <-
-    traff_tbl_all_w_missing %>%
-    select(-...1)
-}
-
-if ("X" %in% names(traff_tbl_all_w_missing)) {
-  traff_tbl_all_w_missing <-
-    traff_tbl_all_w_missing %>%
-    select(-X)
-}
+traff_tbl_all_w_missing_trans[numeric_cols][
+  is.na(
+    traff_tbl_all_w_missing_trans[numeric_cols]
+  )
+] <- 0
 
 
 # =============================================================================
-# TRANSACTION CONVERTER
+# AVERAGE TRAFFIC BY DAY
 # =============================================================================
 
-transaction_converter <- readRDS(
-  transaction_converter_file
-)
+avg_traffic_day <- traff_tbl_all_w_missing %>%
+  group_by(
+    banner,
+    channel,
+    trans_date
+  ) %>%
+  summarize(
+    avg_traffic_day = mean(
+      traffic_out
+    ),
+    .groups = "drop"
+  )
 
 
 # =============================================================================
-# TRANSACTIONS MASTER
+# ZERO-TRANSACTION ROWS
 # =============================================================================
 
-transactions_master <- readr::read_csv(
-  transactions_master_file,
-  show_col_types = FALSE
-)
+traff_tbl_all_w_missing_no_trans <-
+  traff_tbl_all_w_missing_trans %>%
+  filter(
+    transactions_cnt == 0
+  )
+
+traff_tbl_all_w_missing_trans <-
+  traff_tbl_all_w_missing_trans %>%
+  anti_join(
+    traff_tbl_all_w_missing_no_trans,
+    by = c(
+      "ssc_store_number",
+      "trans_date"
+    )
+  )
 
 
 # =============================================================================
-# VALIDATE IMPORTED OBJECTS
+# VALIDATE OUTPUTS
 # =============================================================================
 
 stopifnot(
-  is.data.frame(previous_traffic_update),
-  is.data.frame(full_traffic_history),
-  is.data.frame(location_tbl),
-  is.data.frame(time_dimension_tbl),
-  is.data.frame(transactions),
-  is.data.frame(sales),
-  is.data.frame(merch_net_sales),
-  is.data.frame(traff_locs_tbl),
-  is.data.frame(no_traff_locs_tbl),
-  is.data.frame(traff_tbl_all_w_missing),
-  is.data.frame(transaction_converter),
-  is.data.frame(transactions_master),
-  nrow(previous_traffic_update) > 0,
-  nrow(time_dimension_tbl) > 0,
-  nrow(no_traff_locs_tbl) > 0,
-  nrow(traff_tbl_all_w_missing) > 0,
-  nrow(merch_net_sales) > 0,
-  nrow(transactions_master) > 0,
-  all(!is.na(time_dimension_tbl$trans_date))
+  is.data.frame(traff_tbl_all),
+  is.data.frame(traff_tbl_all_w_missing_trans),
+  is.data.frame(traff_tbl_all_w_missing_no_trans),
+  is.data.frame(avg_traffic_day),
+  nrow(traff_tbl_all) > 0,
+  nrow(traff_tbl_all_w_missing_trans) > 0
 )
 
-
-# =============================================================================
-# SAVE REQUIRED MODULE 01 OUTPUTS
-# =============================================================================
-
-module_01_objects <- list(
-  timestamp_last_run = timestamp_last_run,
-  previous_traffic_update = previous_traffic_update,
-  full_traffic_history = full_traffic_history,
-  location_tbl = location_tbl,
-  time_dimension_tbl = time_dimension_tbl,
-  transactions = transactions,
-  sales = sales,
-  merch_net_sales = merch_net_sales,
-  traff_locs_tbl = traff_locs_tbl,
-  no_traff_locs_tbl = no_traff_locs_tbl,
-  traff_tbl_all_w_missing = traff_tbl_all_w_missing,
-  transaction_converter = transaction_converter,
-  transactions_master = transactions_master
-)
-
-for (
-  object_name in names(module_01_objects)
-) {
-  saveRDS(
-    module_01_objects[[object_name]],
-    file.path(
-      rds_dir,
-      paste0(
-        object_name,
-        ".rds"
-      )
-    )
+message(
+  "Non-traffic location rows: ",
+  format(
+    nrow(traff_tbl_all),
+    big.mark = ",",
+    scientific = FALSE
   )
-}
+)
+
+message(
+  "Traffic-counter rows: ",
+  format(
+    nrow(traff_tbl_all_w_missing_trans),
+    big.mark = ",",
+    scientific = FALSE
+  )
+)
+
+message(
+  "Zero-transaction traffic-counter rows: ",
+  format(
+    nrow(traff_tbl_all_w_missing_no_trans),
+    big.mark = ",",
+    scientific = FALSE
+  )
+)
+
+
+# =============================================================================
+# SAVE REQUIRED FEATURE DATASETS
+# =============================================================================
+
+saveRDS(
+  traff_tbl_all,
+  file.path(
+    rds_dir,
+    "traff_tbl_all.rds"
+  )
+)
+
+saveRDS(
+  traff_tbl_all_w_missing_trans,
+  file.path(
+    rds_dir,
+    "traff_tbl_all_w_missing_trans.rds"
+  )
+)
+
+saveRDS(
+  traff_tbl_all_w_missing_no_trans,
+  file.path(
+    rds_dir,
+    "traff_tbl_all_w_missing_no_trans.rds"
+  )
+)
+
+saveRDS(
+  avg_traffic_day,
+  file.path(
+    rds_dir,
+    "avg_traffic_day.rds"
+  )
+)
 
 
 # =============================================================================
 # CONFIRM REQUIRED FILES
 # =============================================================================
 
-module_01_files <- file.path(
+module_02_files <- file.path(
   rds_dir,
-  paste0(
-    names(module_01_objects),
-    ".rds"
+  c(
+    "traff_tbl_all.rds",
+    "traff_tbl_all_w_missing_trans.rds",
+    "traff_tbl_all_w_missing_no_trans.rds",
+    "avg_traffic_day.rds"
   )
 )
 
 stopifnot(
-  all(file.exists(module_01_files)),
-  all(file.info(module_01_files)$size > 0)
+  all(file.exists(module_02_files)),
+  all(file.info(module_02_files)$size > 0)
 )
 
-
-# =============================================================================
-# MODULE SUMMARY
-# =============================================================================
-
-message("---------------------------------------")
-message("MODULE 01 SUMMARY")
-message("---------------------------------------")
-
-message(
-  "Previous traffic rows: ",
-  format(
-    nrow(previous_traffic_update),
-    big.mark = ",",
-    scientific = FALSE
-  )
-)
-
-message(
-  "Calendar rows: ",
-  format(
-    nrow(time_dimension_tbl),
-    big.mark = ",",
-    scientific = FALSE
-  )
-)
-
-message(
-  "Calendar missing trans_date count: ",
-  sum(is.na(time_dimension_tbl$trans_date))
-)
-
-message(
-  "Traffic-counter stores: ",
-  format(
-    nrow(traff_locs_tbl),
-    big.mark = ",",
-    scientific = FALSE
-  )
-)
-
-message(
-  "No-counter stores: ",
-  format(
-    nrow(no_traff_locs_tbl),
-    big.mark = ",",
-    scientific = FALSE
-  )
-)
-
-message(
-  "Stage 3 traffic rows: ",
-  format(
-    nrow(traff_tbl_all_w_missing),
-    big.mark = ",",
-    scientific = FALSE
-  )
-)
-
-message("MODULE 01 COMPLETE")
+message("MODULE 02 COMPLETE")
