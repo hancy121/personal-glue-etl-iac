@@ -1,579 +1,803 @@
+# =============================================================================
+# MONTHLY VALIDATION REPORT
+# STAGE 3 VALIDATION PIPELINE
+# AWS SAGEMAKER
+# =============================================================================
 
-# ================================================================
-# CELL 2 — AUTOMATED STAGE 3 VALIDATION REPORTS
-# Run after every successful Stage 3 pipeline execution.
-# Generates: Daily, Weekly, Monthly and YoY reports.
-# ================================================================
+options(warn = 1, stringsAsFactors = FALSE)
 
-from pathlib import Path
-from datetime import datetime
-import os
-import re
-import shutil
-import subprocess
+MONTHLY_REPORT_VERSION <- "MONTHLY_VALIDATION_REPORT_V10"
 
-# ================================================================
-# 1. PATH CONFIGURATION
-# ================================================================
-
-BASE_DIR = Path(
-    "/home/ec2-user/SageMaker/"
-    "stage3-notebooks/stage3_validations"
-)
-
-CODE_DIR = BASE_DIR / "code"
-INPUT_DIR = BASE_DIR / "input"
-WORK_DIR = BASE_DIR / "work"
-VALIDATION_DIR = WORK_DIR / "validation"
-OUTPUT_DIR = BASE_DIR / "output"
-REPORT_DIR = OUTPUT_DIR / "combined_reports"
-LOG_DIR = BASE_DIR / "logs"
-SCRIPTS_DIR = BASE_DIR / "scripts"
-
-R_ENV_DIR = BASE_DIR / "r-validation-env"
-RSCRIPT = R_ENV_DIR / "bin" / "Rscript"
-
-SYNC_SCRIPT = SCRIPTS_DIR / "sync_stage3_validation_files.sh"
-RUNNER_FILE = CODE_DIR / "run_validation_reports.R"
-CONFIG_FILE = CODE_DIR / "00_packages_and_configuration_for_validations.R"
-
-STAGE3_FILE = (
-    INPUT_DIR / "traff_tbl_all_w_missing_merch_3.21_w_FY25.csv"
-)
-
-for folder in [
-    CODE_DIR, INPUT_DIR, WORK_DIR,
-    VALIDATION_DIR, OUTPUT_DIR, REPORT_DIR, LOG_DIR
-]:
-    folder.mkdir(parents=True, exist_ok=True)
-
-if not RSCRIPT.exists():
-    raise RuntimeError("R environment not found. Run Cell 1 first.")
-
-if not SYNC_SCRIPT.exists():
-    raise FileNotFoundError(f"S3 sync script not found: {SYNC_SCRIPT}")
-
-SYNC_SCRIPT.chmod(0o755)
-
-
-# ================================================================
-# 2. SYNC LATEST FILES FROM S3
-# ================================================================
-
-print("=" * 70)
-print("STEP 1 — SYNC LATEST STAGE 3 FILES")
-print("=" * 70)
-
-sync = subprocess.run(
-    ["bash", str(SYNC_SCRIPT)],
-    cwd=str(BASE_DIR),
-    capture_output=True,
-    text=True
-)
-
-print(sync.stdout)
-if sync.stderr:
-    print(sync.stderr)
-
-if sync.returncode != 0:
-    raise RuntimeError("S3 synchronization failed.")
-
-print("S3 synchronization completed.")
-
-
-# ================================================================
-# 3. VERIFY REQUIRED FILES
-# ================================================================
-
-required_code_files = [
-    "00_packages_and_configuration_for_validations.R",
-    "daily_validation.R",
-    "daily_report.R",
-    "weekly_validation.R",
-    "weekly_report.R",
-    "monthly_feature_drift.R",
-    "monthly_prediction_drift.R",
-    "monthly_model_accuracy.R",
-    "monthly_report.R",
-    "12_year_over_year_validation.R",
-    "12_year_over_year_report.R",
-    "run_validation_reports.R"
+required_packages <- c("data.table", "openxlsx", "jsonlite")
+missing_packages <- required_packages[
+  !vapply(required_packages, requireNamespace, quietly = TRUE, FUN.VALUE = logical(1))
 ]
-
-required_input_files = [
-    "traff_tbl_all_w_missing_merch_3.21_w_FY25.csv",
-    "full_traffic_history.rds",
-    "traff_locs_tbl.rds",
-    "time_dimension_tbl.rds",
-    "sales.rds",
-    "transactions.rds",
-    "traffic_training.rds",
-    "official_missing_days_model_merch_Q4_2026.rds",
-    "missing_days_recipe_prep.rds"
-]
-
-missing_files = [
-    str(CODE_DIR / name)
-    for name in required_code_files
-    if not (CODE_DIR / name).is_file()
-]
-
-missing_files += [
-    str(INPUT_DIR / name)
-    for name in required_input_files
-    if not (INPUT_DIR / name).is_file()
-]
-
-if missing_files:
-    raise FileNotFoundError(
-        "Missing required files:\n" + "\n".join(missing_files)
-    )
-
-print(
-    f"Verified {len(required_code_files)} code files "
-    f"and {len(required_input_files)} input files."
-)
-
-
-# ================================================================
-# 4. RESOLVE LATEST COMPLETED STAGE 3 BUSINESS DATE
-# ================================================================
-
-print()
-print("=" * 70)
-print("STEP 2 — RESOLVE LATEST COMPLETED BUSINESS DATE")
-print("=" * 70)
-
-date_resolver = r'''
-sales <- readRDS(Sys.getenv("SALES_FILE"))
-transactions <- readRDS(Sys.getenv("TRANSACTIONS_FILE"))
-traffic_history <- readRDS(Sys.getenv("TRAFFIC_HISTORY_FILE"))
-
-# Actual schemas:
-# Sales: trans_date
-# Transactions: trans_date
-# Full traffic history: date
-
-if (!"trans_date" %in% names(sales)) {
-    stop("Sales is missing trans_date.")
+if (length(missing_packages) > 0L) {
+  stop(
+    paste0("Required R package(s) are not installed: ", paste(missing_packages, collapse = ", ")),
+    call. = FALSE
+  )
 }
 
-if (!"trans_date" %in% names(transactions)) {
-    stop("Transactions is missing trans_date.")
-}
-
-if (!"date" %in% names(traffic_history)) {
-    stop("Traffic history is missing date.")
-}
-
-# Convert to Date objects.
-sales_dates <- as.Date(sales$trans_date)
-transaction_dates <- as.Date(transactions$trans_date)
-traffic_dates <- as.Date(traffic_history$date)
-
-if (all(is.na(sales_dates))) {
-    stop("No valid dates found in sales.")
-}
-
-if (all(is.na(transaction_dates))) {
-    stop("No valid dates found in transactions.")
-}
-
-if (all(is.na(traffic_dates))) {
-    stop("No valid dates found in traffic history.")
-}
-
-# Convert Date values to numeric days for safe comparison.
-traffic_numeric <- as.numeric(traffic_dates)
-
-sales_numeric <- unique(
-    as.numeric(sales_dates[!is.na(sales_dates)])
-)
-
-transaction_numeric <- unique(
-    as.numeric(transaction_dates[!is.na(transaction_dates)])
-)
-
-traffic_through_numeric <- max(
-    traffic_numeric,
-    na.rm = TRUE
-)
-
-# Find dates present in both sales and transactions.
-common_dates <- intersect(
-    sales_numeric,
-    transaction_numeric
-)
-
-# Restrict to dates supported by counter-traffic history.
-common_dates <- common_dates[
-    common_dates <= traffic_through_numeric
-]
-
-if (length(common_dates) == 0) {
-    stop("No completed common business date found.")
-}
-
-# Select latest completed business date.
-latest_numeric <- max(common_dates, na.rm = TRUE)
-
-# Restore Date class explicitly before formatting.
-latest_date <- as.Date(
-    latest_numeric,
-    origin = "1970-01-01"
-)
-
-traffic_through <- as.Date(
-    traffic_through_numeric,
-    origin = "1970-01-01"
-)
-
-cat(
-    "LATEST_STAGE3_BUSINESS_DATE=",
-    format(latest_date, format = "%Y-%m-%d"),
-    "\n",
-    sep = ""
-)
-
-cat(
-    "COUNTER_TRAFFIC_THROUGH_DATE=",
-    format(traffic_through, format = "%Y-%m-%d"),
-    "\n",
-    sep = ""
-)
-'''
-
-date_environment = os.environ.copy()
-
-date_environment.update({
-    "SALES_FILE": str(INPUT_DIR / "sales.rds"),
-    "TRANSACTIONS_FILE": str(INPUT_DIR / "transactions.rds"),
-    "TRAFFIC_HISTORY_FILE": str(
-        INPUT_DIR / "full_traffic_history.rds"
-    )
+suppressPackageStartupMessages({
+  library(data.table)
+  library(openxlsx)
+  library(jsonlite)
 })
 
-date_result = subprocess.run(
-    [str(RSCRIPT), "-e", date_resolver],
-    cwd=str(CODE_DIR),
-    env=date_environment,
-    capture_output=True,
-    text=True
+# =============================================================================
+# CONFIGURATION
+# =============================================================================
+
+configuration_file <- Sys.getenv(
+  "STAGE3_CONFIGURATION_FILE",
+  unset = "00_packages_and_configuration_for_validations.R"
 )
+if (!file.exists(configuration_file)) {
+  stop(paste0("Configuration file was not found:\n", configuration_file), call. = FALSE)
+}
+source(configuration_file, local = TRUE)
 
-if date_result.stdout:
-    print(date_result.stdout, end="")
+message("")
+message("========================================")
+message("MONTHLY VALIDATION REPORT STARTED")
+message("REPORT VERSION: ", MONTHLY_REPORT_VERSION)
+message("========================================")
 
-if date_result.stderr:
-    print(date_result.stderr, end="")
-
-if date_result.returncode != 0:
-    raise RuntimeError(
-        "Could not resolve latest Stage 3 business date."
-    )
-
-date_match = re.search(
-    r"LATEST_STAGE3_BUSINESS_DATE=(\d{4}-\d{2}-\d{2})",
-    date_result.stdout
+required_configuration_variables <- c(
+  "validation_dir", "combined_reports_dir", "stage3_output_file",
+  "monthly_report_file", "report_execution_date", "report_execution_date_suffix",
+  "overwrite_same_day_reports"
 )
-
-if not date_match:
-    raise RuntimeError(
-        "Date resolver did not return a valid business date."
-    )
-
-STAGE3_BUSINESS_DATE = date_match.group(1)
-
-print("Selected business date:", STAGE3_BUSINESS_DATE)
-
-
-# ================================================================
-# 5. CONFIGURE VALIDATION ENVIRONMENT
-# ================================================================
-
-validation_environment = os.environ.copy()
-
-validation_environment.update({
-
-    "PATH": (
-        f"{R_ENV_DIR / 'bin'}:"
-        f"{os.environ.get('PATH', '')}"
-    ),
-
-    "AWS_REGION": "us-east-2",
-    "AWS_DEFAULT_REGION": "us-east-2",
-    "VALIDATION_TIME_ZONE": "America/Chicago",
-
-    "STAGE3_VALIDATION_CODE_DIR": str(CODE_DIR),
-    "STAGE3_VALIDATION_INPUT_DIR": str(INPUT_DIR),
-    "STAGE3_VALIDATION_WORK_ROOT": str(WORK_DIR),
-    "STAGE3_VALIDATION_WORK_DIR": str(VALIDATION_DIR),
-    "STAGE3_VALIDATION_OUTPUT_DIR": str(OUTPUT_DIR),
-    "STAGE3_COMBINED_REPORTS_DIR": str(REPORT_DIR),
-
-    "STAGE3_CONFIGURATION_FILE": str(CONFIG_FILE),
-
-    # Explicit latest Stage 3 business date.
-    "STAGE3_BUSINESS_DATE": STAGE3_BUSINESS_DATE,
-
-    "VALIDATION_OVERWRITE_REPORTS": "true",
-
-    "VALIDATION_S3_BUCKET": "analytics-ea-ds-dev",
-
-    "VALIDATION_S3_INPUT_PREFIX": (
-        "ELASTICITY/Missing_Days_Imputation/output/output"
-    ),
-
-    "VALIDATION_S3_REPORT_PREFIX": (
-        "ELASTICITY/Missing_Days_Imputation/output/output/combined_reports"
-    ),
-
-    "YOY_PRIOR_YEAR": "2025",
-    "YOY_CURRENT_YEAR": "2026",
-    "YOY_MINIMUM_COVERAGE_PERCENT": "80",
-    "YOY_PASS_COVERAGE_PERCENT": "90",
-    "YOY_MAXIMUM_PASS_GAP_POINTS": "5",
-    "YOY_FLAT_TOLERANCE_PERCENT": "1",
-
-    "YOY_STAGE3_FILE": str(STAGE3_FILE),
-
-    "YOY_TRAFFIC_HISTORY_FILE": str(
-        INPUT_DIR / "full_traffic_history.rds"
-    ),
-
-    "YOY_COUNTER_LOCATIONS_FILE": str(
-        INPUT_DIR / "traff_locs_tbl.rds"
-    ),
-
-    "YOY_CALENDAR_FILE": str(
-        INPUT_DIR / "time_dimension_tbl.rds"
-    ),
-
-    "STAGE3_FINAL_FILE": str(STAGE3_FILE),
-
-    "TIME_DIMENSION_FILE": str(
-        INPUT_DIR / "time_dimension_tbl.rds"
-    ),
-
-    "VALIDATION_DIR": str(VALIDATION_DIR),
-    "REPORT_DIR": str(REPORT_DIR)
-})
-
-
-# ================================================================
-# 6. CLEAR PREVIOUS LOCAL OUTPUTS
-# ================================================================
-
-print()
-print("STEP 3 — CLEAR PREVIOUS LOCAL OUTPUTS")
-
-for directory in [VALIDATION_DIR, REPORT_DIR]:
-
-    directory.mkdir(parents=True, exist_ok=True)
-
-    for item in directory.iterdir():
-
-        if item.is_file() or item.is_symlink():
-            item.unlink()
-
-        elif item.is_dir():
-            shutil.rmtree(item)
-
-print("Previous local validation outputs cleared.")
-
-
-# ================================================================
-# 7. CHECK R SCRIPT SYNTAX
-# ================================================================
-
-print()
-print("=" * 70)
-print("STEP 4 — CHECK R SCRIPT SYNTAX")
-print("=" * 70)
-
-for filename in required_code_files:
-
-    file_path = CODE_DIR / filename
-
-    check = subprocess.run(
-        [
-            str(RSCRIPT),
-            "-e",
-            (
-                f"parse(file={str(file_path)!r}); "
-                f"cat('SYNTAX OK: {filename}\\n')"
-            )
-        ],
-        cwd=str(CODE_DIR),
-        env=validation_environment,
-        capture_output=True,
-        text=True
-    )
-
-    if check.stdout:
-        print(check.stdout, end="")
-
-    if check.stderr:
-        print(check.stderr, end="")
-
-    if check.returncode != 0:
-        raise RuntimeError(
-            f"R syntax check failed: {filename}"
-        )
-
-print("All R scripts passed syntax checks.")
-
-
-# ================================================================
-# 8. EXECUTE VALIDATION RUNNER
-# ================================================================
-
-print()
-print("=" * 70)
-print("STEP 5 — EXECUTE ALL VALIDATION REPORTS")
-print("=" * 70)
-
-print("Stage 3 business date:", STAGE3_BUSINESS_DATE)
-
-run_timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-
-log_file = (
-    LOG_DIR /
-    f"stage3_validation_{run_timestamp}.log"
-)
-
-print("Runner:", RUNNER_FILE)
-print("Log:", log_file)
-
-with log_file.open("w", encoding="utf-8") as log_handle:
-
-    process = subprocess.Popen(
-        [str(RSCRIPT), str(RUNNER_FILE)],
-        cwd=str(CODE_DIR),
-        env=validation_environment,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        bufsize=1
-    )
-
-    if process.stdout is None:
-        raise RuntimeError(
-            "Could not capture validation output."
-        )
-
-    for line in process.stdout:
-
-        print(line, end="")
-
-        log_handle.write(line)
-        log_handle.flush()
-
-    return_code = process.wait()
-
-if return_code != 0:
-    raise RuntimeError(
-        f"Validation runner failed with exit code {return_code}. "
-        f"Check log: {log_file}"
-    )
-
-
-# ================================================================
-# 9. VERIFY FOUR FINAL REPORTS
-# ================================================================
-
-print()
-print("=" * 70)
-print("STEP 6 — VERIFY FINAL REPORTS")
-print("=" * 70)
-
-expected_types = {
-    "daily",
-    "weekly",
-    "monthly",
-    "yoy"
+missing_configuration_variables <- required_configuration_variables[
+  !vapply(required_configuration_variables, exists, logical(1), inherits = TRUE)
+]
+if (length(missing_configuration_variables) > 0L) {
+  stop(
+    paste0("Missing configuration variable(s): ", paste(missing_configuration_variables, collapse = ", ")),
+    call. = FALSE
+  )
 }
 
-reports = sorted(
-    REPORT_DIR.glob("*.xlsx")
+dir.create(validation_dir, recursive = TRUE, showWarnings = FALSE)
+dir.create(combined_reports_dir, recursive = TRUE, showWarnings = FALSE)
+
+FEATURE_DRIFT_RESULT_FILE <- file.path(validation_dir, "monthly_feature_drift_result.rds")
+MODEL_ACCURACY_RESULT_FILE <- file.path(validation_dir, "monthly_model_accuracy_result.rds")
+MONTHLY_REPORT_METADATA_FILE <- file.path(validation_dir, "monthly_report_metadata.rds")
+MONTHLY_REPORT_STATUS_FILE <- file.path(validation_dir, "monthly_report_status.json")
+TEMPORARY_MONTHLY_REPORT_FILE <- file.path(
+  validation_dir,
+  paste0("monthly_", report_execution_date_suffix, "_temporary.xlsx")
 )
 
-reports_by_type = {}
-
-for report in reports:
-
-    report_type = report.name.split("_", 1)[0].lower()
-
-    reports_by_type.setdefault(
-        report_type, []
-    ).append(report)
-
-missing_types = (
-    expected_types - set(reports_by_type)
+required_input_files <- c(
+  stage3_output_file,
+  FEATURE_DRIFT_RESULT_FILE,
+  MODEL_ACCURACY_RESULT_FILE
 )
-
-unexpected_types = (
-    set(reports_by_type) - expected_types
-)
-
-duplicates = {
-    report_type: files
-    for report_type, files in reports_by_type.items()
-    if len(files) != 1
+if (any(!file.exists(required_input_files))) {
+  stop(
+    paste0("Required input file(s) are missing:\n", paste(required_input_files[!file.exists(required_input_files)], collapse = "\n")),
+    call. = FALSE
+  )
 }
 
-if (
-    missing_types
-    or unexpected_types
-    or duplicates
-    or len(reports) != 4
-):
+# =============================================================================
+# HELPERS
+# =============================================================================
 
-    raise RuntimeError(
-        "Report verification failed.\n"
-        f"Missing: {sorted(missing_types)}\n"
-        f"Unexpected: {sorted(unexpected_types)}\n"
-        f"Duplicates: {list(duplicates)}\n"
-        f"Found: {[p.name for p in reports]}"
-    )
+safe_numeric <- function(x) {
+  if (length(x) == 0L || is.na(x[[1L]])) return(NA_real_)
+  suppressWarnings(as.numeric(x[[1L]]))
+}
 
-for report_type in [
-    "daily",
-    "weekly",
-    "monthly",
-    "yoy"
-]:
+safe_character <- function(x, default = "Unavailable") {
+  if (length(x) == 0L || is.na(x[[1L]]) || !nzchar(trimws(as.character(x[[1L]])))) return(default)
+  as.character(x[[1L]])
+}
 
-    report = reports_by_type[report_type][0]
+format_number_text <- function(x) {
+  x <- safe_numeric(x)
+  if (is.na(x) || !is.finite(x)) return("Unavailable")
+  format(round(x, 0), big.mark = ",", scientific = FALSE, trim = TRUE)
+}
 
-    if report.stat().st_size == 0:
-        raise RuntimeError(
-            f"Generated report is empty: {report}"
-        )
+format_decimal_text <- function(x, digits = 2L) {
+  x <- safe_numeric(x)
+  if (is.na(x) || !is.finite(x)) return("Unavailable")
+  format(round(x, digits), nsmall = digits, scientific = FALSE, trim = TRUE)
+}
 
-    print(
-        f"{report_type.upper():8} "
-        f"{report.name} "
-        f"({report.stat().st_size:,} bytes)"
-    )
+format_percent_text <- function(x) {
+  x <- safe_numeric(x)
+  if (is.na(x) || !is.finite(x)) return("Unavailable")
+  paste0(format_decimal_text(x, 2L), "%")
+}
 
+format_date_text <- function(x) {
+  x <- suppressWarnings(as.Date(as.character(x)))
+  if (length(x) != 1L || is.na(x)) return("Unavailable")
+  format(x, "%B %d, %Y")
+}
 
-# ================================================================
-# 10. COMPLETION
-# ================================================================
+standardize_date <- function(x, name = "date") {
+  if (inherits(x, "IDate")) return(x)
+  if (inherits(x, "Date")) return(as.IDate(x))
+  raw <- trimws(as.character(x))
+  raw[raw %in% c("", "NA", "N/A", "NULL", "null", "None", "NONE")] <- NA_character_
+  parsed <- suppressWarnings(as.IDate(substr(raw, 1L, 10L), format = "%Y-%m-%d"))
+  invalid <- unique(raw[!is.na(raw) & is.na(parsed)])
+  if (length(invalid) > 0L) {
+    stop(paste0("Invalid date value(s) in ", name, ": ", paste(head(invalid, 20L), collapse = ", ")), call. = FALSE)
+  }
+  parsed
+}
 
-print()
-print("=" * 70)
-print("STAGE 3 VALIDATION REPORTS COMPLETED")
-print("=" * 70)
+normalize_status <- function(x) {
+  x <- toupper(trimws(as.character(x)))
+  if (length(x) == 0L || is.na(x[[1L]]) || !nzchar(x[[1L]])) return("REVIEW")
+  x <- x[[1L]]
+  if (x == "INSUFFICIENT DATA") return("REVIEW")
+  if (!x %in% c("PASS", "REVIEW", "FAIL")) return("REVIEW")
+  x
+}
 
-print("Business date:", STAGE3_BUSINESS_DATE)
-print("Reports directory:", REPORT_DIR)
-print("Execution log:", log_file)
+status_from_vector <- function(x) {
+  x <- vapply(x, normalize_status, character(1))
+  if (any(x == "FAIL")) return("FAIL")
+  if (any(x == "REVIEW")) return("REVIEW")
+  "PASS"
+}
 
-print()
-print("GENERATED REPORTS:")
-print("1. Daily")
-print("2. Weekly")
-print("3. Monthly")
-print("4. Year-over-Year")
+validate_columns <- function(data, columns, name) {
+  missing <- setdiff(columns, names(data))
+  if (length(missing) > 0L) {
+    stop(paste0(name, " is missing column(s): ", paste(missing, collapse = ", ")), call. = FALSE)
+  }
+}
+
+validate_result_fields <- function(result, fields, name) {
+  if (!is.list(result)) stop(paste0(name, " is not a list."), call. = FALSE)
+  missing <- setdiff(fields, names(result))
+  if (length(missing) > 0L) {
+    stop(paste0(name, " is missing field(s): ", paste(missing, collapse = ", ")), call. = FALSE)
+  }
+}
+
+prepare_report_data <- function(data, empty_message = "No records were found.") {
+  data <- copy(as.data.table(data))
+  if (ncol(data) == 0L || nrow(data) == 0L) return(data.table(Message = empty_message))
+  data
+}
+
+write_rds_safely <- function(object, path) {
+  tmp <- paste0(path, ".tmp")
+  if (file.exists(tmp)) unlink(tmp, force = TRUE)
+  saveRDS(object, tmp, compress = TRUE)
+  if (!file.exists(tmp) || is.na(file.info(tmp)$size) || file.info(tmp)$size <= 0) {
+    stop(paste0("Failed to create temporary RDS:\n", tmp), call. = FALSE)
+  }
+  if (file.exists(path)) unlink(path, force = TRUE)
+  if (!file.rename(tmp, path)) stop(paste0("Failed to publish RDS:\n", path), call. = FALSE)
+}
+
+write_json_safely <- function(object, path) {
+  tmp <- paste0(path, ".tmp")
+  if (file.exists(tmp)) unlink(tmp, force = TRUE)
+  jsonlite::write_json(object, tmp, pretty = TRUE, auto_unbox = TRUE, na = "null")
+  if (!file.exists(tmp) || is.na(file.info(tmp)$size) || file.info(tmp)$size <= 0) {
+    stop(paste0("Failed to create temporary JSON:\n", tmp), call. = FALSE)
+  }
+  if (file.exists(path)) unlink(path, force = TRUE)
+  if (!file.rename(tmp, path)) stop(paste0("Failed to publish JSON:\n", path), call. = FALSE)
+}
+
+# =============================================================================
+# LOAD RESULTS
+# =============================================================================
+
+feature_result <- readRDS(FEATURE_DRIFT_RESULT_FILE)
+accuracy_result <- readRDS(MODEL_ACCURACY_RESULT_FILE)
+stage3 <- fread(stage3_output_file, showProgress = FALSE)
+
+if (nrow(stage3) == 0L) stop("Stage 3 output contains no rows.", call. = FALSE)
+
+validate_result_fields(
+  feature_result,
+  c("report_date", "report_date_source", "fiscal_year", "fiscal_month", "month_start", "month_through", "month_end", "feature_drift", "overall_status"),
+  "Feature-drift result"
+)
+validate_result_fields(
+  accuracy_result,
+  c("report_date", "fiscal_year", "fiscal_month", "month_start", "month_through", "model_accuracy", "overall_status"),
+  "Model-accuracy result"
+)
+
+REPORT_DATE <- as.IDate(as.character(feature_result$report_date))
+REPORT_DATE_SOURCE <- safe_character(feature_result$report_date_source)
+REPORT_FY <- as.integer(feature_result$fiscal_year)
+REPORT_MONTH <- as.character(feature_result$fiscal_month)
+MONTH_START <- as.IDate(as.character(feature_result$month_start))
+MONTH_THROUGH <- as.IDate(as.character(feature_result$month_through))
+MONTH_END <- as.IDate(as.character(feature_result$month_end))
+
+# =============================================================================
+# STANDARDIZE STAGE 3
+# =============================================================================
+
+validate_columns(
+  stage3,
+  c("ssc_store_number", "trans_date", "fiscal_year", "fiscal_month", "banner", "traffic_out", "complete_day_status"),
+  "Stage 3 output"
+)
+
+stage3[, `:=`(
+  ssc_store_number = trimws(as.character(ssc_store_number)),
+  trans_date = standardize_date(trans_date, "stage3$trans_date"),
+  fiscal_year = suppressWarnings(as.integer(fiscal_year)),
+  fiscal_month = trimws(as.character(fiscal_month)),
+  banner = toupper(trimws(as.character(banner))),
+  traffic_out = suppressWarnings(as.numeric(traffic_out)),
+  complete_day_status = tolower(trimws(as.character(complete_day_status)))
+)]
+
+brand_map <- c(
+  "K" = "KAY", "KAY" = "KAY",
+  "Z" = "ZALES", "ZALES" = "ZALES",
+  "J" = "JARED", "JARED" = "JARED",
+  "P" = "PAGODA", "PAGODA" = "PAGODA",
+  "B" = "BANTER", "BANTER" = "BANTER"
+)
+
+stage3[, Brand := unname(brand_map[banner])]
+stage3[is.na(Brand) & !is.na(banner) & banner != "", Brand := banner]
+stage3[is.na(Brand) | Brand == "", Brand := paste0("UNMAPPED - ", ssc_store_number)]
+
+stage3 <- stage3[
+  !is.na(trans_date) & !is.na(fiscal_year) & !is.na(fiscal_month) & fiscal_month != "" &
+    !is.na(ssc_store_number) & ssc_store_number != ""
+]
+
+month_data <- stage3[
+  fiscal_year == REPORT_FY & fiscal_month == REPORT_MONTH &
+    trans_date >= MONTH_START & trans_date <= MONTH_THROUGH
+]
+if (nrow(month_data) == 0L) stop("No Stage 3 rows were found for the reporting month.", call. = FALSE)
+
+# =============================================================================
+# MONTHLY TRAFFIC SUMMARY
+# =============================================================================
+
+summarize_traffic <- function(data) {
+  predicted_flags <- data$complete_day_status %in% c("missing", "imputed", "predicted")
+  actual_flags <- data$complete_day_status == "complete"
+  zero_flags <- data$complete_day_status == "complete_zero"
+
+  actual_traffic <- sum(data$traffic_out[actual_flags], na.rm = TRUE)
+  predicted_traffic <- sum(data$traffic_out[predicted_flags], na.rm = TRUE)
+  total_traffic <- sum(data$traffic_out, na.rm = TRUE)
+
+  data.table(
+    total_stores = uniqueN(data$ssc_store_number),
+    received_stores = uniqueN(data$ssc_store_number[actual_flags]),
+    total_store_days = nrow(data),
+    actual_rows = sum(actual_flags, na.rm = TRUE),
+    predicted_rows = sum(predicted_flags, na.rm = TRUE),
+    complete_zero_rows = sum(zero_flags, na.rm = TRUE),
+    actual_traffic = round(actual_traffic, 0),
+    predicted_traffic = round(predicted_traffic, 0),
+    total_traffic = round(total_traffic, 0),
+    avg_traffic = round(mean(data$traffic_out[is.finite(data$traffic_out)], na.rm = TRUE), 1)
+  )
+}
+
+monthly_by_brand <- month_data[, summarize_traffic(.SD), by = Brand]
+monthly_all <- summarize_traffic(month_data)
+monthly_all[, Brand := "ALL BRANDS"]
+setcolorder(monthly_all, c("Brand", setdiff(names(monthly_all), "Brand")))
+monthly_summary <- rbindlist(
+  list(monthly_all, monthly_by_brand),
+  use.names = TRUE,
+  fill = TRUE
+)
+
+# Corporate-facing name. Source-system banner remains PAGODA.
+monthly_summary[Brand == "PAGODA", Brand := "BANTER BY PIERCING PAGODA"]
+
+brand_order <- c(
+  "ALL BRANDS", "KAY", "ZALES", "JARED",
+  "BANTER BY PIERCING PAGODA"
+)
+monthly_summary[, Brand_Order := match(Brand, brand_order)]
+monthly_summary[is.na(Brand_Order), Brand_Order := length(brand_order) + 1L]
+setorder(monthly_summary, Brand_Order, Brand)
+monthly_summary[, Brand_Order := NULL]
+
+# Exact business-facing column set and order requested for sheet 2.
+setnames(monthly_summary, "Brand", "brand")
+setcolorder(
+  monthly_summary,
+  c(
+    "brand",
+    "total_stores",
+    "received_stores",
+    "total_store_days",
+    "actual_rows",
+    "predicted_rows",
+    "complete_zero_rows",
+    "actual_traffic",
+    "predicted_traffic",
+    "total_traffic",
+    "avg_traffic"
+  )
+)
+
+# =============================================================================
+# OTHER REPORT TABLES
+# =============================================================================
+
+feature_drift_report <- as.data.table(feature_result$feature_drift)
+model_accuracy_report <- as.data.table(accuracy_result$model_accuracy)
+if ("Bias_Percentage" %in% names(model_accuracy_report)) {
+  setnames(model_accuracy_report, "Bias_Percentage", "over_under_predict_pct")
+}
+
+# The workbook displays only the six approved feature-drift inputs.
+approved_feature_order <- c(
+  "Sales",
+  "Transaction Count",
+  "Transaction Ratio",
+  "Traffic 7 Days Earlier",
+  "Average Traffic per Date",
+  "Average Traffic by Day of Week"
+)
+
+# Keep the seven required source columns before applying presentation labels.
+feature_drift_columns <- c(
+  "Brand",
+  "Feature",
+  "Current_Month_Median",
+  "Previous_Month_Median",
+  "Last_Year_Current_Month_Median",
+  "Last_Year_Previous_Month_Median",
+  "Current_Month_Change_Percent",
+  "Last_Year_Change_Percent",
+  "Difference_vs_Last_Year_pp"
+)
+
+missing_feature_columns <- setdiff(feature_drift_columns, names(feature_drift_report))
+if (length(missing_feature_columns) > 0L) {
+  stop(
+    paste0(
+      "Monthly feature-drift result is missing expected column(s): ",
+      paste(missing_feature_columns, collapse = ", ")
+    ),
+    call. = FALSE
+  )
+}
+
+# Exclude any legacy or unapproved feature rows from the workbook.
+feature_drift_report <- feature_drift_report[
+  Feature %in% approved_feature_order
+]
+
+# Preserve a predictable feature order within each brand.
+feature_drift_report[, Feature_Order := match(Feature, approved_feature_order)]
+setorder(feature_drift_report, Brand, Feature_Order)
+feature_drift_report[, Feature_Order := NULL]
+
+# Use readable Excel column headers; source field names remain unchanged upstream.
+setnames(
+  feature_drift_report,
+  old = feature_drift_columns,
+  new = c(
+    "Brand",
+    "Feature",
+    "Current Month Median",
+    "Previous Month Median",
+    "Last Year's Current Month Median",
+    "Last Year's Previous Month Median",
+    "Current Month Change (%)",
+    "Last Year's Change (%)",
+    "Difference vs Last Year (pp)"
+  )
+)
+
+# Business-facing label for the legacy PAGODA source population.
+if ("Brand" %in% names(model_accuracy_report)) {
+  model_accuracy_report[Brand == "PAGODA", Brand := "BANTER BY PIERCING PAGODA"]
+}
+
+missing_traffic_rows <- month_data[is.na(traffic_out) | !is.finite(traffic_out), .N]
+negative_traffic_rows <- month_data[is.finite(traffic_out) & traffic_out < 0, .N]
+duplicate_store_dates <- month_data[, .N, by = .(ssc_store_number, trans_date)][N > 1L, .N]
+unknown_status_rows <- month_data[
+  !complete_day_status %in% c("complete", "complete_zero", "missing", "imputed", "predicted"), .N
+]
+monthly_output_status <- if (
+  any(c(missing_traffic_rows, negative_traffic_rows, duplicate_store_dates, unknown_status_rows) > 0L)
+) "FAIL" else "PASS"
+
+monthly_output_quality <- data.table(
+  Fiscal_Year = REPORT_FY,
+  Fiscal_Month = REPORT_MONTH,
+  Month_Start = as.Date(MONTH_START),
+  Month_Through = as.Date(MONTH_THROUGH),
+  Official_Month_End = as.Date(MONTH_END),
+  Final_Rows = nrow(month_data),
+  Unique_Stores = uniqueN(month_data$ssc_store_number),
+  Missing_Traffic_Rows = missing_traffic_rows,
+  Negative_Traffic_Rows = negative_traffic_rows,
+  Duplicate_Store_Dates = duplicate_store_dates,
+  Unknown_Status_Rows = unknown_status_rows,
+  Status = monthly_output_status
+)
+
+overall_model_accuracy_status <- normalize_status(accuracy_result$overall_status)
+overall_monthly_status <- status_from_vector(c(
+  monthly_output_status,
+  overall_model_accuracy_status
+))
+
+all_model_accuracy <- model_accuracy_report[Brand == "ALL BRANDS"]
+
+feature_summary_text <- paste0(
+  uniqueN(feature_drift_report$Feature),
+  " approved input features compared using median values by brand; current month vs previous month and the equivalent comparison last year."
+)
+
+executive_summary <- data.table(
+  Validation = c(
+    "Overall Monthly Status", "Monthly Traffic Output", "Feature Drift",
+    "Model Accuracy"
+  ),
+  Status = c(
+    overall_monthly_status, monthly_output_status, "INFORMATIONAL",
+    overall_model_accuracy_status
+  ),
+  Key_Result = c(
+    paste0("Overall result across monthly output quality and model accuracy: ", overall_monthly_status),
+    paste0(format_number_text(nrow(month_data)), " store-days; ", format_number_text(sum(month_data$traffic_out, na.rm = TRUE)), " total traffic"),
+    feature_summary_text,
+    if (nrow(all_model_accuracy) == 1L) paste0("WAPE ", format_percent_text(all_model_accuracy$WAPE[[1L]]), "; Bias ", format_percent_text(all_model_accuracy$over_under_predict_pct[[1L]])) else "Unavailable"
+  ),
+  Business_Meaning = c(
+    paste0("Overall monthly monitoring result through ", format_date_text(MONTH_THROUGH), "."),
+    "Checks published Stage 3 traffic values, classifications, and unique store-date rows.",
+    "Compares median input-feature values month over month and against the equivalent monthly movement last year.",
+    "Compares approved-model predictions with known observed traffic."
+  ),
+  Required_Action = c(
+    if (overall_monthly_status == "PASS") "No action required." else "Review flagged output-quality or model-accuracy results.",
+    if (monthly_output_status == "PASS") "No action required." else "Correct invalid, duplicate, or unknown-status rows.",
+    "Use the feature-level changes to identify input variables with unusual movement.",
+    if (overall_model_accuracy_status == "PASS") "No action required." else "Review brand-level WAPE, bias, and MAE."
+  )
+)
+
+# =============================================================================
+# DEFINITIONS
+# =============================================================================
+
+executive_definitions <- data.table(
+  Field = c("Overall Monthly Status", "Monthly Traffic Output", "Feature Drift", "Model Accuracy", "PASS", "REVIEW", "FAIL"),
+  Business_Definition = c(
+    "Worst result across monthly output quality and model accuracy.",
+    "Checks that published Stage 3 traffic is valid, classified, and unique by store-date.",
+    "Compares median input-feature values month over month and against the equivalent monthly movement last year.",
+    "Compares approved-model predictions with known observed traffic.",
+    "Within approved validation thresholds.",
+    "Requires business or model-owner review.",
+    "Exceeded an approved failure threshold."
+  )
+)
+
+traffic_definitions <- data.table(
+  Field = c(
+    "brand", "total_stores", "received_stores", "total_store_days",
+    "actual_rows", "predicted_rows", "complete_zero_rows",
+    "actual_traffic", "predicted_traffic", "total_traffic", "avg_traffic"
+  ),
+  Business_Definition = c(
+    "Business banner represented in the reporting month.",
+    "Distinct stores represented in the monthly Stage 3 population.",
+    "Distinct stores with at least one complete actual-traffic row in the reporting month.",
+    "Total store-date rows represented in the reporting month.",
+    "Store-date rows with directly observed actual traffic.",
+    "Store-date rows with model-imputed traffic.",
+    "Store-date rows classified as legitimate complete zero-traffic days.",
+    "Sum of directly observed actual traffic.",
+    "Sum of model-imputed traffic.",
+    "Sum of final Stage 3 traffic across all represented store-days.",
+    "Mean final traffic per represented store-day."
+  )
+)
+
+feature_definitions <- data.table(
+  Field = c(
+    "Brand",
+    "Feature",
+    "Current Month Median",
+    "Previous Month Median",
+    "Last Year's Current Month Median",
+    "Last Year's Previous Month Median",
+    "Current Month Change (%)",
+    "Last Year's Change (%)",
+    "Difference vs Last Year (pp)"
+  ),
+  Business_Definition = c(
+    "Business population being monitored.",
+    "One of the six approved input features shown with a business-friendly name.",
+    "Median feature value in the current reporting fiscal month.",
+    "Median feature value in the previous fiscal month.",
+    "Median feature value in the equivalent current fiscal month last year.",
+    "Median feature value in the fiscal month immediately before the equivalent month last year.",
+    "Percentage change in the feature median from the previous month to the current month.",
+    "Percentage change in the feature median across the equivalent two fiscal months last year.",
+    "Current monthly percentage change minus last year's monthly percentage change, expressed in percentage points."
+  )
+)
+
+accuracy_definitions <- data.table(
+  Field = c("Total_Stores_Tested", "Total_Store_Days_Tested", "Actual_Traffic_Overall", "Predicted_Traffic_Overall", "MAE", "WAPE", "over_under_predict_pct", "Status"),
+  Business_Definition = c(
+    "Stores in matched actual-prediction pairs.", "Matched store-date pairs.",
+    "Total observed traffic in test pairs.", "Total model prediction in test pairs.",
+    "Average absolute prediction error in visits.", "Total absolute error as a percentage of actual traffic.",
+    "Predicted minus actual traffic as a percentage of actual traffic; negative means underprediction.",
+    "Accuracy result based on approved thresholds."
+  )
+)
+
+quality_definitions <- data.table(
+  Field = c("Final_Rows", "Unique_Stores", "Missing_Traffic_Rows", "Negative_Traffic_Rows", "Duplicate_Store_Dates", "Unknown_Status_Rows", "Status"),
+  Business_Definition = c(
+    "Stage 3 store-date rows in the reporting month.", "Unique stores represented.",
+    "Rows with missing or non-finite final traffic.", "Rows with final traffic below zero.",
+    "Repeated store-date combinations.", "Rows with unrecognized completion status.",
+    "Output-quality result."
+  )
+)
+
+# =============================================================================
+# WORKBOOK
+# =============================================================================
+
+wb <- createWorkbook(creator = "Stage 3 Monthly Validation")
+
+title_blue <- "#203864"
+medium_blue <- "#D9E1F2"
+light_blue <- "#D9EAF7"
+dark_text <- "#333333"
+white <- "#FFFFFF"
+border_grey <- "#B7C9E2"
+
+title_style <- createStyle(fontName = "Calibri", fontSize = 16, fontColour = white, fgFill = title_blue, textDecoration = "bold", halign = "left", valign = "center")
+subtitle_style <- createStyle(fontName = "Calibri", fontSize = 11, fontColour = dark_text, fgFill = light_blue, halign = "left", valign = "center", wrapText = TRUE)
+header_style <- createStyle(fontName = "Calibri", fontSize = 10, fontColour = dark_text, fgFill = medium_blue, textDecoration = "bold", halign = "center", valign = "center", wrapText = TRUE, border = "Bottom", borderColour = border_grey)
+body_style <- createStyle(fontName = "Calibri", fontSize = 10, fontColour = dark_text, valign = "top", wrapText = TRUE)
+pass_style <- createStyle(fontColour = "#006100", fgFill = "#C6EFCE", textDecoration = "bold", halign = "center")
+review_style <- createStyle(fontColour = "#9C6500", fgFill = "#FFEB9C", textDecoration = "bold", halign = "center")
+fail_style <- createStyle(fontColour = "#9C0006", fgFill = "#FFC7CE", textDecoration = "bold", halign = "center")
+insufficient_style <- createStyle(fontColour = "#595959", fgFill = "#D9E1F2", textDecoration = "bold", halign = "center")
+integer_style <- createStyle(numFmt = "#,##0")
+decimal_style <- createStyle(numFmt = "#,##0.00")
+date_style <- createStyle(numFmt = "mmm d, yyyy")
+
+add_report_sheet <- function(sheet_name, title, subtitle, data, definitions, widths = NULL) {
+  data <- prepare_report_data(data)
+  column_count <- max(1L, ncol(data))
+  addWorksheet(wb, sheet_name, gridLines = FALSE)
+  writeData(wb, sheet_name, title, startRow = 1L, startCol = 1L)
+  mergeCells(wb, sheet_name, cols = seq_len(column_count), rows = 1L)
+  addStyle(wb, sheet_name, title_style, rows = 1L, cols = seq_len(column_count), gridExpand = TRUE)
+  setRowHeights(wb, sheet_name, rows = 1L, heights = 28)
+  writeData(wb, sheet_name, subtitle, startRow = 2L, startCol = 1L)
+  mergeCells(wb, sheet_name, cols = seq_len(column_count), rows = 2L)
+  addStyle(wb, sheet_name, subtitle_style, rows = 2L, cols = seq_len(column_count), gridExpand = TRUE)
+  setRowHeights(wb, sheet_name, rows = 2L, heights = 38)
+  writeDataTable(wb, sheet_name, data, startRow = 4L, startCol = 1L, tableStyle = "TableStyleLight9", withFilter = TRUE)
+  addStyle(wb, sheet_name, header_style, rows = 4L, cols = seq_len(ncol(data)), gridExpand = TRUE)
+  if (nrow(data) > 0L) addStyle(wb, sheet_name, body_style, rows = 5L:(4L + nrow(data)), cols = seq_len(ncol(data)), gridExpand = TRUE)
+  if (!is.null(widths)) {
+    setColWidths(wb, sheet_name, cols = seq_len(min(length(widths), ncol(data))), widths = widths[seq_len(min(length(widths), ncol(data)))])
+  } else {
+    setColWidths(wb, sheet_name, cols = seq_len(ncol(data)), widths = "auto")
+  }
+  definition_row <- 4L + nrow(data) + 3L
+  writeData(wb, sheet_name, "How to Read This Sheet", startRow = definition_row, startCol = 1L)
+  mergeCells(wb, sheet_name, cols = 1:2, rows = definition_row)
+  addStyle(wb, sheet_name, title_style, rows = definition_row, cols = 1:2, gridExpand = TRUE)
+  writeDataTable(wb, sheet_name, definitions, startRow = definition_row + 2L, startCol = 1L, tableStyle = "TableStyleLight9", withFilter = FALSE)
+  addStyle(wb, sheet_name, body_style, rows = (definition_row + 3L):(definition_row + 2L + nrow(definitions)), cols = 1:2, gridExpand = TRUE)
+  setColWidths(wb, sheet_name, cols = 1L, widths = max(34, ifelse(is.null(widths), 34, widths[[1L]])))
+  setColWidths(wb, sheet_name, cols = 2L, widths = 88)
+  freezePane(wb, sheet_name, firstActiveRow = 5L)
+  invisible(data)
+}
+
+color_status <- function(sheet_name, data, status_columns = "Status") {
+  styles <- list(PASS = pass_style, REVIEW = review_style, FAIL = fail_style, "INSUFFICIENT DATA" = insufficient_style, "LIMITED SAMPLE" = review_style, "NOT EVALUATED" = insufficient_style, EVALUATED = pass_style, SUFFICIENT = pass_style)
+  for (column in intersect(status_columns, names(data))) {
+    column_number <- match(column, names(data))
+    values <- toupper(trimws(as.character(data[[column]])))
+    for (name in names(styles)) {
+      rows <- which(values == name)
+      if (length(rows) > 0L) addStyle(wb, sheet_name, styles[[name]], rows = 4L + rows, cols = column_number, gridExpand = TRUE)
+    }
+  }
+}
+
+format_columns <- function(sheet_name, data, columns, style) {
+  numbers <- match(columns, names(data))
+  numbers <- numbers[!is.na(numbers)]
+  if (length(numbers) > 0L && nrow(data) > 0L) addStyle(wb, sheet_name, style, rows = 5L:(4L + nrow(data)), cols = numbers, gridExpand = TRUE, stack = TRUE)
+}
+
+report_subtitle <- paste0(
+  "Fiscal Year ", REPORT_FY, " | Fiscal Month ", REPORT_MONTH, " | ",
+  format_date_text(MONTH_START), " through ", format_date_text(MONTH_THROUGH)
+)
+
+add_report_sheet("1 Executive Summary", "Stage 3 Monthly Validation Report", report_subtitle, executive_summary, executive_definitions, c(28, 15, 50, 66, 66))
+color_status("1 Executive Summary", executive_summary, "Status")
+
+add_report_sheet(
+  "2 Monthly Traffic", "Monthly Traffic Summary",
+  paste0(report_subtitle, " | Observed, imputed, and official final traffic by business population."),
+  monthly_summary, traffic_definitions,
+  c(30, 14, 16, 18, 14, 16, 20, 18, 20, 18, 16)
+)
+format_columns(
+  "2 Monthly Traffic",
+  monthly_summary,
+  c(
+    "total_stores", "received_stores", "total_store_days",
+    "actual_rows", "predicted_rows", "complete_zero_rows",
+    "actual_traffic", "predicted_traffic", "total_traffic"
+  ),
+  integer_style
+)
+format_columns("2 Monthly Traffic", monthly_summary, "avg_traffic", decimal_style)
+
+feature_comparison_subtitle <- paste0(
+  report_subtitle,
+  " | Current: FY", REPORT_FY, " ", REPORT_MONTH,
+  " vs FY", feature_result$previous_fiscal_year, " ", feature_result$previous_fiscal_month,
+  " | Last year: FY", feature_result$last_year_current_fiscal_year, " ",
+  feature_result$last_year_current_fiscal_month, " vs FY",
+  feature_result$last_year_previous_fiscal_year, " ",
+  feature_result$last_year_previous_fiscal_month,
+  " | Six approved features; median-based comparison using ", feature_result$elapsed_days_compared,
+  " elapsed fiscal days per period. Results grouped by brand."
+)
+add_report_sheet(
+  "3 Feature Drift",
+  "Monthly Feature Drift",
+  feature_comparison_subtitle,
+  feature_drift_report,
+  feature_definitions,
+  c(30, 34, 20, 20, 24, 24, 24, 24, 25)
+)
+format_columns(
+  "3 Feature Drift",
+  feature_drift_report,
+  c(
+    "Current Month Median",
+    "Previous Month Median",
+    "Last Year's Current Month Median",
+    "Last Year's Previous Month Median",
+    "Current Month Change (%)",
+    "Last Year's Change (%)",
+    "Difference vs Last Year (pp)"
+  ),
+  decimal_style
+)
+
+add_report_sheet("4 Model Accuracy", "Monthly Model Accuracy", report_subtitle, model_accuracy_report, accuracy_definitions)
+color_status("4 Model Accuracy", model_accuracy_report, "Status")
+format_columns("4 Model Accuracy", model_accuracy_report, c("Total_Stores_Tested", "Total_Store_Days_Tested", "Actual_Traffic_Overall", "Predicted_Traffic_Overall"), integer_style)
+format_columns("4 Model Accuracy", model_accuracy_report, c("MAE", "RMSE", "WAPE", "over_under_predict_pct"), decimal_style)
+
+add_report_sheet("5 Output Quality", "Monthly Output Quality", report_subtitle, monthly_output_quality, quality_definitions)
+color_status("5 Output Quality", monthly_output_quality, "Status")
+format_columns("5 Output Quality", monthly_output_quality, c("Month_Start", "Month_Through", "Official_Month_End"), date_style)
+format_columns("5 Output Quality", monthly_output_quality, c("Final_Rows", "Unique_Stores", "Missing_Traffic_Rows", "Negative_Traffic_Rows", "Duplicate_Store_Dates", "Unknown_Status_Rows"), integer_style)
+
+for (sheet_name in names(wb)) {
+  pageSetup(wb, sheet = sheet_name, orientation = if (sheet_name == "1 Executive Summary") "portrait" else "landscape", fitToWidth = 1L, fitToHeight = 0L)
+}
+
+# =============================================================================
+# SAVE OUTPUTS
+# =============================================================================
+
+if (file.exists(TEMPORARY_MONTHLY_REPORT_FILE)) unlink(TEMPORARY_MONTHLY_REPORT_FILE, force = TRUE)
+saveWorkbook(wb, TEMPORARY_MONTHLY_REPORT_FILE, overwrite = TRUE)
+if (!file.exists(TEMPORARY_MONTHLY_REPORT_FILE) || file.info(TEMPORARY_MONTHLY_REPORT_FILE)$size <= 0) {
+  stop("Temporary monthly report was not created correctly.", call. = FALSE)
+}
+if (file.exists(monthly_report_file) && !isTRUE(overwrite_same_day_reports)) {
+  stop(paste0("Same-day monthly report exists and overwrite is disabled:\n", monthly_report_file), call. = FALSE)
+}
+if (file.exists(monthly_report_file)) unlink(monthly_report_file, force = TRUE)
+if (!file.copy(TEMPORARY_MONTHLY_REPORT_FILE, monthly_report_file, overwrite = TRUE)) {
+  stop(paste0("Monthly report could not be published:\n", monthly_report_file), call. = FALSE)
+}
+unlink(TEMPORARY_MONTHLY_REPORT_FILE, force = TRUE)
+
+report_info <- file.info(monthly_report_file)
+report_md5 <- unname(tools::md5sum(monthly_report_file))
+
+failed_validations <- executive_summary[Status == "FAIL" & Validation != "Overall Monthly Status", Validation]
+review_validations <- executive_summary[Status == "REVIEW" & Validation != "Overall Monthly Status", Validation]
+
+metadata <- list(
+  stage = "STAGE3",
+  report_type = "MONTHLY",
+  report_version = MONTHLY_REPORT_VERSION,
+  report_execution_date = report_execution_date,
+  report_through_date = REPORT_DATE,
+  report_date_source = REPORT_DATE_SOURCE,
+  fiscal_year = REPORT_FY,
+  fiscal_month = REPORT_MONTH,
+  month_start = MONTH_START,
+  month_through = MONTH_THROUGH,
+  official_month_end = MONTH_END,
+  overall_status = overall_monthly_status,
+  validation_statuses = list(
+    monthly_traffic_output = monthly_output_status,
+    model_accuracy = overall_model_accuracy_status
+  ),
+  final_rows = nrow(month_data),
+  unique_stores = uniqueN(month_data$ssc_store_number),
+  total_final_traffic = sum(month_data$traffic_out, na.rm = TRUE),
+  failed_validations = failed_validations,
+  review_validations = review_validations,
+  report_file = monthly_report_file,
+  report_size_bytes = report_info$size,
+  report_md5 = report_md5,
+  sheet_names = names(wb),
+  created_at = Sys.time()
+)
+write_rds_safely(metadata, MONTHLY_REPORT_METADATA_FILE)
+
+payload <- list(
+  stage = "STAGE3",
+  report_type = "MONTHLY",
+  report_version = MONTHLY_REPORT_VERSION,
+  report_execution_date = as.character(report_execution_date),
+  report_through_date = as.character(REPORT_DATE),
+  report_date_source = REPORT_DATE_SOURCE,
+  fiscal_year = REPORT_FY,
+  fiscal_month = REPORT_MONTH,
+  overall_status = overall_monthly_status,
+  final_rows = nrow(month_data),
+  unique_stores = uniqueN(month_data$ssc_store_number),
+  total_final_traffic = round(sum(month_data$traffic_out, na.rm = TRUE), 0),
+  failed_validations = failed_validations,
+  review_validations = review_validations,
+  report_filename = basename(monthly_report_file),
+  report_size_bytes = report_info$size,
+  report_md5 = report_md5,
+  workbook_sheet_count = length(names(wb)),
+  workbook_sheets = names(wb)
+)
+write_json_safely(payload, MONTHLY_REPORT_STATUS_FILE)
+
+message("")
+message("========================================")
+message("MONTHLY VALIDATION REPORT CREATED")
+message("========================================")
+message("Report version: ", MONTHLY_REPORT_VERSION)
+message("Fiscal period: FY", REPORT_FY, " ", REPORT_MONTH)
+message("Report period: ", MONTH_START, " through ", MONTH_THROUGH)
+message("Overall monthly status: ", overall_monthly_status)
+message("Final Stage 3 rows: ", format_number_text(nrow(month_data)))
+message("Unique stores: ", format_number_text(uniqueN(month_data$ssc_store_number)))
+message("Monthly report: ", monthly_report_file)
+message("Report metadata: ", MONTHLY_REPORT_METADATA_FILE)
+message("Status JSON: ", MONTHLY_REPORT_STATUS_FILE)
+message("Report MD5: ", report_md5)
+message("MONTHLY REPORT MODULE COMPLETE")
