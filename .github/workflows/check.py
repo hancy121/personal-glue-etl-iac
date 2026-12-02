@@ -286,3 +286,54 @@ Traffic, store group and record status
 4. Script 4 finds eligible non-counter stores using the location master and uses Model 2 to estimate their traffic.
 5. Script 4 combines both populations and produces the final traffic output.
 
+
+
+
+
+
+
+
+
+
+There are two important columns in the pipeline: `complete_day_status` and `store_group`.
+
+### **1. Stage 3 output — Model 1**
+
+File: `traff_tbl_all_w_missing_merch_3.21_w_FY25.csv`
+
+| Column: `complete_day_status` | Meaning                                     |
+| ----------------------------- | ------------------------------------------- |
+| `complete`                    | Actual/complete counter traffic             |
+| `missing`                     | Predicted traffic by Model 1                |
+| `complete_zero`               | Zero-transaction record retained separately |
+
+Stage 3 uses `complete_day_status` to distinguish these records.
+
+### **2. Stage 4 output — Model 2 + combined data**
+
+File: `traff_tbl_complete_missing_imputed_merch_pos_3_21_w_FY25.csv`
+
+| Column                | Values            | Meaning                                                                 |
+| --------------------- | ----------------- | ----------------------------------------------------------------------- |
+| `complete_day_status` | `complete`        | Actual/complete counter traffic                                         |
+| `complete_day_status` | `missing`         | Model 1 prediction                                                      |
+| `complete_day_status` | `imputed`         | Non-counter record; may be Model 2 predicted or zero-transaction record |
+| `store_group`         | `traffic_store`   | Counter store                                                           |
+| `store_group`         | `projected_store` | Non-counter store                                                       |
+
+**Important distinction:**
+
+- `complete_day_status` tells you the record's status.
+- `store_group` tells you the store category.
+
+### **Quick reference**
+
+| Traffic type                        | `complete_day_status` | `store_group`     |
+| ----------------------------------- | --------------------- | ----------------- |
+| Actual counter traffic              | `complete`            | `traffic_store`   |
+| Model 1 prediction                  | `missing`             | `traffic_store`   |
+| Model 2 prediction                  | `imputed`             | `projected_store` |
+| Non-counter zero-transaction record | `imputed`             | `projected_store` |
+
+One limitation: `imputed` alone cannot confirm that Model 2 actually generated a prediction. The current script does not create a separate status value for that distinction.&#x20;
+
