@@ -1,263 +1,288 @@
-Imagine you are managing a jewellery company with hundreds of stores. Every day, each store generates a traffic number — how many customers visited that store.
+Let's forget the code for a moment. Imagine you're explaining this project to a new employee who joined the company yesterday.
 
-Your boss asks you a simple question:
+I'll explain the business problem first, then the files, then how the two models work together.
 
-**"How did our store traffic perform in FY2027 compared with FY2026?"**
+# **1. What is this project trying to do?**
 
-The problem is that the two years don't necessarily have the same data. Some days have actual traffic, some have predicted traffic, and some are confirmed zero-traffic days.
+Imagine a jewellery company has 3,000 stores.
 
-Our Python script solves this by acting like a careful accountant. It checks the records, finds equivalent days in both years, and compares them fairly.
+Those stores fall into two categories:
 
-Let's follow the story.
+- **Category A – Stores with traffic counters:** These stores have physical devices that count how many customers enter the store.
+- **Category B – Stores without traffic counters:** These stores don't have those devices. But the company still has their sales and transaction information.
 
-## **1. First, the script opens the Stage 3 CSV**
+The company wants to know the daily customer traffic for all its stores.
 
-Think of the CSV as a big register containing traffic records for every store and every date.
+The problem is that some stores have no traffic data, and even stores with counters sometimes have missing daily readings.
 
-A record might look like this:
+That's why the company built two models.
 
-| Store | Banner | FY   | Week | Day | Traffic | Status   |
-| ----- | ------ | ---- | ---- | --- | ------- | -------- |
-| A1048 | KAY    | 2026 | 20   | 3   | 100     | complete |
-| A1048 | KAY    | 2027 | 20   | 3   | 120     | complete |
+# **2. First, where does the information come from?**
 
-The script doesn't need every column. It only takes the columns needed to identify a store-day, classify its traffic, and compare the two years.
+Think of these files as different departments providing information to our project.
 
-## **2. Next, it gives every record an identity**
+**The important input files**
 
-The script checks `complete_day_status` and `traffic_out`.
+**1.&#x20;**`full_traffic_history_storehours.csv`
 
-It puts each record into one of five categories:
+Contains historical traffic-counter readings: store, date, traffic in, traffic out and related data.
 
-| Original status | Traffic | Script classification |
-| --------------- | ------- | --------------------- |
-| complete        | 100     | ACTUAL                |
-| missing         | 120     | PREDICTED             |
-| complete_zero   | 0       | CONFIRMED_ZERO        |
-| complete_zero   | 50      | REVIEW                |
-| Anything else   | Any     | UNKNOWN               |
+This tells us which stores have recorded traffic readings.
 
-Why do this?
+**2.&#x20;**`location_tbl.csv`
 
-Because not every traffic number has the same meaning.
+Contains the company's store master list and store information, such as store number, banner, channel and opening/closing dates.
 
-- ACTUAL means the traffic was recorded.
-- PREDICTED means the traffic was estimated by the model.
-- CONFIRMED_ZERO means the store genuinely had zero traffic.
-- REVIEW means the status and traffic value contradict each other.
-- UNKNOWN means the record doesn't fit the expected rules.
+This tells us which stores exist, including stores that have no traffic history.
 
-The script doesn't treat REVIEW and UNKNOWN records as valid comparison data.
+**3.&#x20;**`full_sales_and_transactions_merch_positive.csv`
 
-## **3. Then, it decides how far into FY2027 to compare**
+Contains store-level sales and transaction information.
 
-Imagine FY2027 data is available only up to:
+This provides useful information even when a store has no traffic counter.
 
-- Fiscal week 20
-- Day of week 3
+**4.&#x20;**`time_dimension_tbl.csv`
 
-That becomes the comparison cutoff.
+Contains calendar information, including fiscal year, month, week and day.
 
-The script says:
+This helps create daily records for stores.
 
-"We have FY2027 data up to Wednesday of week 20. Therefore, I'll compare both years only up to that equivalent point."
+These are the input files read by the scripts. The uploaded code shows their file paths, but does not document the upstream process that originally generates each source file.&#x20;
 
-This prevents an unfair comparison where FY2026 has a full year of data but FY2027 has only a partial year.
+output(10).txt
 
-## **4. Now comes the most important part: finding matching days**
 
-Imagine Store A1048 belongs to KAY.
 
-The script looks for the same store, same banner, same fiscal week, and same weekday in both years.
+# **3. Now imagine the project receives these 5 stores**
 
-**Store A1048 — KAY**
+Let's use a small example.
 
-FY2026
+| Store   | Has traffic counter? | Has sales data? |
+| ------- | -------------------- | --------------- |
+| Store A | Yes                  | Yes             |
+| Store B | Yes                  | Yes             |
+| Store C | Yes                  | Yes             |
+| Store D | No                   | Yes             |
+| Store E | No                   | Yes             |
 
-# **100**
+The project needs to produce daily traffic for all five stores.
 
-Week 20 · Wednesday
+But there is a problem:
 
-FY2027
+- Store A has traffic readings for every day.
+- Store B has a counter, but some days have missing readings.
+- Store C has a counter, but some days have missing readings.
+- Store D has no counter.
+- Store E has no counter.
 
-# **120**
+How do we handle this?
 
-Week 20 · Wednesday
+# **4. Script 3: Model 1 handles stores with counters**
 
-**Matched store-day**
+First, Script 3 reads the traffic history file.
 
-Valid pair
+It identifies stores that have at least one positive historical `traffic_out` reading.
 
-Both records refer to the same store and equivalent fiscal weekday, so they can be compared.
+For example:
 
-The matching key is:
+| Store | Historical traffic readings | Script 3 classification         |
+| ----- | --------------------------- | ------------------------------- |
+| A     | 100, 150, 200               | Counter store                   |
+| B     | 120, 0, 180                 | Counter store                   |
+| C     | 100, 0, 150                 | Counter store                   |
+| D     | No positive readings        | Not identified as counter store |
+| E     | No positive readings        | Not identified as counter store |
 
-`ssc_store_number + banner + fiscal_week + day_of_week`
+Now Script 3 focuses on A, B and C.
 
-The script repeats this process across all stores and eligible days.
+It creates a daily calendar for these stores and compares their traffic readings with their transaction information.
 
-If a matching record doesn't exist in one year, that store-day is excluded from that particular comparison.
+For example:
 
-## **5. Now the script creates three separate comparisons**
+| Store | Date   | Transactions | Actual traffic |
+| ----- | ------ | ------------ | -------------- |
+| A     | Monday | 100          | 120            |
+| B     | Monday | 80           | Missing        |
+| C     | Monday | 90           | Missing        |
 
-This is the most important design decision.
+The system identifies records that need traffic estimation using its missing-day rule.
 
-We don't calculate everything together. We create three independent comparisons.
+Then Model 1 predicts the missing traffic.
 
-### **Comparison A: Actual traffic**
+**Script 3 output**
 
-The script asks:
+Illustrative example
 
-"Where do I have ACTUAL traffic in both FY2026 and FY2027 for the same store-day?"
+| Store | Traffic | Status   |
+| ----- | ------- | -------- |
+| A     | 120     | complete |
+| B     | 95      | missing  |
+| C     | 110     | missing  |
 
-Example:
+- `complete` = actual/complete counter-store record.
+- `missing` = traffic predicted by Model 1.
+- `complete_zero` = zero-transaction record retained separately.
 
-| FY2026        | FY2027        | Include? |
-| ------------- | ------------- | -------- |
-| Actual 100    | Actual 120    | Yes      |
-| Predicted 100 | Actual 120    | No       |
-| Actual 100    | Predicted 120 | No       |
+  Output CSV
 
-Only actual-versus-actual pairs are included.
+  `traff_tbl_all_w_missing_merch_3.21_w_FY25.csv`
 
-### **Comparison B: Predicted traffic**
+This is the important part: Script 3 does not process stores D and E as non-counter stores. It focuses on the counter-store population.
 
-Now the script asks:
+# **5. Script 4: Model 2 handles stores without counters**
 
-"Where do I have PREDICTED traffic in both years for the same store-day?"
+Now comes the part you were struggling with.
 
-| FY2026        | FY2027        | Include? |
-| ------------- | ------------- | -------- |
-| Predicted 100 | Predicted 120 | Yes      |
-| Actual 100    | Predicted 120 | No       |
-| Predicted 100 | Actual 120    | No       |
+Script 4 needs to handle D and E.
 
-Only predicted-versus-predicted pairs are included.
+But how does it know D and E exist if they don't have traffic history?
 
-### **Comparison C: Final traffic**
+Remember the `location_tbl.csv` file?
 
-This comparison is different.
+That file contains the company's store master list.
 
-The script asks:
+Script 4 takes that complete list and removes stores already identified as counter stores.
 
-"How much total traffic did the business have, regardless of whether the number came from actual data, prediction, or a confirmed zero?"
+What remains is the list of eligible non-counter stores.
 
-It includes:
+For our example:
 
-- ACTUAL
-- PREDICTED
-- CONFIRMED_ZERO
+**Company store master list**
 
-Example:
+From `location_tbl.csv`
 
-| FY2026           | FY2027        | Include? |
-| ---------------- | ------------- | -------- |
-| Actual 100       | Actual 120    | Yes      |
-| Predicted 100    | Predicted 120 | Yes      |
-| Predicted 100    | Actual 120    | Yes      |
-| Confirmed zero 0 | Actual 120    | Yes      |
-| Review 50        | Actual 120    | No       |
+Store A
 
-Notice something important: **Final traffic allows an actual record in one year to match a predicted record in the other year.**
+Store B
 
-That is intentional because final traffic represents the combined business traffic, not just one data source.
+Store C
 
-## **6. After matching, it calculates the totals**
+Store D
 
-Suppose the matched records for one banner produce:
+Store E
 
-| Metric            | FY2026 | FY2027 |
-| ----------------- | ------ | ------ |
-| Actual traffic    | 10,000 | 11,000 |
-| Predicted traffic | 2,000  | 2,400  |
-| Final traffic     | 12,000 | 13,400 |
+**Remove counter stores**
 
-The script calculates:
+Store A
 
-**Traffic difference**
+Store B
 
-\\[ FY2027 - FY2026 \\]
+Store C
 
-**YoY percentage**
+**Remaining eligible non-counter stores**
 
-\\[ \frac{FY2027-FY2026}{FY2026}\times100 \\]
+Store D
 
-For final traffic:
+Store E
 
-\\[ \frac{13,400-12,000}{12,000}\times100 =11.67\\% \\]
+This is the role of `anti_join()` in creating `no_traff_locs_tbl`.
 
-So final traffic increased by 11.67%.
+Now Script 4 creates daily records for D and E using:
 
-The same calculations happen separately for actual and predicted traffic.
+- Store information from `location_tbl.csv`.
+- Dates from `time_dimension_tbl.csv`.
+- Sales and transactions from the sales/transactions file.
+- Other features required by Model 2.
 
-## **7. Finally, it creates the summary CSV**
+It then uses the trained Model 2 to estimate traffic for eligible non-counter stores with transactions.
 
-The script groups the results by banner and adds an ALL BRANDS summary.
+For example:
 
-The output contains the comparison results, such as:
+| Store | Transactions | Model 2 traffic |
+| ----- | ------------ | --------------- |
+| D     | 75           | 90              |
+| E     | 110          | 130             |
 
-- Banner
-- FY2026 traffic
-- FY2027 traffic
-- Traffic difference
-- YoY percentage
-- Matched stores
-- Matched store-days
+These are estimated traffic values, not actual counter readings.
 
-It then saves one final CSV.
+# **6. Finally, Script 4 combines everything**
 
-## **The entire logic in one picture**
+This is the most important part of the entire story.
 
-**Stage 3 CSV**
+Script 4 takes two groups of data:
 
-All store traffic records
+Input 1 — From Script 3
 
-**Classify traffic records**
+**Counter stores**
 
-Actual · Predicted · Confirmed Zero · Review · Unknown
+- Actual traffic readings.
+- Model 1 predicted missing traffic.
+- Zero-transaction records.
 
-**Determine FY2027 cutoff**
+Input 2 — Created inside Script 4
 
-Use equivalent period in both years
+**Non-counter stores**
 
-**Match equivalent store-days**
+- Store information from the location master.
+- Sales and transaction data.
+- Model 2 predicted traffic.
+- Zero-transaction records.
 
-Same store · Banner · Fiscal week · Weekday
+**Final combined traffic dataset**
 
-**Actual**
+Traffic records for both counter and non-counter stores.
 
-Actual vs Actual
+**Final output files**
 
-**Predicted**
+- `traff_tbl_complete_missing_imputed_merch_pos_3_21_w_FY25.csv`
+- `cds_traffic.csv`
+- Timestamped update logs and sandbox update CSV.
 
-Predicted vs Predicted
+Script 4 also adds two important classifications:
 
-**Final**
+| Column                | Meaning                                                     |
+| --------------------- | ----------------------------------------------------------- |
+| `complete_day_status` | Describes the record's traffic status/provenance            |
+| `store_group`         | Describes whether the store is a counter or projected store |
 
-Actual + Predicted + Zero
+For `store_group`:
 
-**Calculate YoY and export CSV**
+- `traffic_store` = identified counter store.
+- `projected_store` = store not found in the counter-store list.
 
-## **One important thing you should understand**
+One detail: Script 4 labels all non-counter daily records `imputed` before scoring. Zero-transaction records are excluded from Model 2 scoring but later added back. So `imputed` does not guarantee that Model 2 actually predicted every individual record.
 
-This method gives you an **apple-to-apple comparison of matched store-days**. But it does not automatically guarantee that the results represent every store in the business.
+output(10).txt
 
-For example, if 100 stores exist but only 70 have matching records in both years, the calculation represents those 70 matched stores.
+# **7. The entire project in one picture**
 
-Also, matching `fiscal_week + day_of_week` assumes the fiscal calendars align between FY2026 and FY2027. If they don't, the matching logic needs adjustment.
+**Input files**
 
-**Test your understanding:**
+Traffic history + Store master + Sales/transactions + Calendar
 
-Suppose a store has:
+**Identify store populations**
 
-- FY2026: Predicted traffic = 80
-- FY2027: Actual traffic = 100
-- Both records have the same store, banner, fiscal week, and weekday.
+Traffic history identifies counter stores; location master supplies the full store list.
 
-Which comparisons include this pair?
+**Script 3**
 
-1. Actual
-2. Predicted
-3. Final
+Counter stores
 
-The correct answer is **Final only**.
+**Model 1**
+
+Predict missing daily traffic
+
+**Script 4**
+
+Non-counter stores
+
+**Model 2**
+
+Estimate daily traffic
+
+**Combine both populations**
+
+Final traffic dataset for all eligible stores
+
+**CDS traffic output**
+
+Traffic, store group and record status
+
+## **8. If you remember only five things**
+
+1. `full_traffic_history_storehours.csv` tells us which stores have recorded counter traffic.
+2. `location_tbl.csv` tells us which stores exist, including those without counter traffic.
+3. Script 3 uses Model 1 to fill missing traffic for identified counter stores.
+4. Script 4 finds eligible non-counter stores using the location master and uses Model 2 to estimate their traffic.
+5. Script 4 combines both populations and produces the final traffic output.
+
