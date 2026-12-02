@@ -1,339 +1,477 @@
-Let's forget the code for a moment. Imagine you're explaining this project to a new employee who joined the company yesterday.
+readr::write_csv(
+  traff_tbl_all_w_missing_trans,
+  "/home/ec2-user/SageMaker/stage4-notebooks/data/stage4_model2_accuracy_features.csv"
+)
+
+
+
+
+
+
+
+# ============================================================
+# CELL 1: PACKAGES, PATHS AND INPUT LOADING
+# ============================================================
+
+required_packages <- c(
+  "dplyr",
+  "tidyr",
+  "readr",
+  "lubridate",
+  "recipes",
+  "parsnip",
+  "xgboost"
+)
+
+missing_packages <- required_packages[
+  !vapply(required_packages, requireNamespace, logical(1), quietly = TRUE)
+]
+
+if (length(missing_packages) > 0) {
+  install.packages(
+    missing_packages,
+    repos = "https://cloud.r-project.org",
+    dependencies = c("Depends", "Imports", "LinkingTo")
+  )
+}
+
+suppressPackageStartupMessages({
+  library(dplyr)
+  library(tidyr)
+  library(readr)
+  library(lubridate)
+  library(recipes)
+  library(parsnip)
+  library(xgboost)
+})
 
-I'll explain the business problem first, then the files, then how the two models work together.
+# ------------------------------------------------------------
+# PATHS
+# ------------------------------------------------------------
 
-# **1. What is this project trying to do?**
+BASE_DIR <- "/home/ec2-user/SageMaker/stage4-notebooks"
 
-Imagine a jewellery company has 3,000 stores.
+FEATURE_DATA_FILE <- file.path(
+  BASE_DIR,
+  "data",
+  "stage4_model2_accuracy_features.csv"
+)
 
-Those stores fall into two categories:
+MODEL_FILE <- file.path(
+  BASE_DIR,
+  "data",
+  "stage2_output",
+  "model",
+  "official_imputed_model_Q4_2025_update_1.2.26.rds"
+)
+
+RECIPE_FILE <- file.path(
+  BASE_DIR,
+  "data",
+  "stage2_output",
+  "model",
+  "imputed_traffic_recipe_prep.rds"
+)
+
+OUTPUT_DIR <- file.path(
+  BASE_DIR,
+  "notebooks",
+  "model_accuracy_output"
+)
+
+dir.create(
+  OUTPUT_DIR,
+  recursive = TRUE,
+  showWarnings = FALSE
+)
+
+# ------------------------------------------------------------
+# CHECK FILES
+# ------------------------------------------------------------
+
+required_files <- c(
+  FEATURE_DATA_FILE,
+  MODEL_FILE,
+  RECIPE_FILE
+)
+
+missing_files <- required_files[!file.exists(required_files)]
+
+if (length(missing_files) > 0) {
+  stop(
+    "Missing required files:\n",
+    paste(missing_files, collapse = "\n"),
+    call. = FALSE
+  )
+}
 
-- **Category A – Stores with traffic counters:** These stores have physical devices that count how many customers enter the store.
-- **Category B – Stores without traffic counters:** These stores don't have those devices. But the company still has their sales and transaction information.
+# ------------------------------------------------------------
+# LOAD MODEL AND RECIPE
+# ------------------------------------------------------------
+
+model_fit <- readRDS(MODEL_FILE)
+recipe_prep <- readRDS(RECIPE_FILE)
+
+# ------------------------------------------------------------
+# LOAD STAGE 4 FEATURE-ENGINEERED DATA
+# ------------------------------------------------------------
+
+stage4_features <- read_csv(
+  FEATURE_DATA_FILE,
+  show_col_types = FALSE
+) %>%
+  mutate(
+    trans_date = as.Date(trans_date)
+  )
+
+cat("CELL 1 COMPLETE\n")
+cat("Feature rows:", nrow(stage4_features), "\n")
+cat("Model loaded:", file.exists(MODEL_FILE), "\n")
+cat("Recipe loaded:", file.exists(RECIPE_FILE), "\n")
+cat("Output directory:", OUTPUT_DIR, "\n")
+
+
+
+
+
+
+
+
+
+
+# ============================================================
+# CELL 2: STAGE 4 MODEL 2 ACCURACY TEST
+# ============================================================
+
+# ------------------------------------------------------------
+# 1. VALIDATE REQUIRED COLUMNS
+# ------------------------------------------------------------
+
+required_columns <- c(
+  "ssc_store_number",
+  "trans_date",
+  "complete_day_status",
+  "traffic_out",
+  "transactions_cnt",
+  "banner"
+)
+
+missing_columns <- setdiff(
+  required_columns,
+  names(stage4_features)
+)
+
+if (length(missing_columns) > 0) {
+  stop(
+    "Missing columns in feature dataset: ",
+    paste(missing_columns, collapse = ", ")
+  )
+}
+
+# ------------------------------------------------------------
+# 2. FIND REQUIRED RECIPE PREDICTORS
+# ------------------------------------------------------------
+
+recipe_variables <- recipes::summary(recipe_prep)
+
+required_predictors <- recipe_variables %>%
+  filter(role == "predictor") %>%
+  pull(variable) %>%
+  unique()
+
+missing_predictors <- setdiff(
+  required_predictors,
+  names(stage4_features)
+)
+
+if (length(missing_predictors) > 0) {
+  stop(
+    "Feature dataset does not contain all Model 2 recipe inputs.\n",
+    "Missing predictors:\n",
+    paste(missing_predictors, collapse = ", ")
+  )
+}
+
+cat("All required Model 2 input columns are available.\n")
+
+# ------------------------------------------------------------
+# 3. SELECT ACTUAL TRAFFIC RECORDS
+# ------------------------------------------------------------
+
+evaluation_data <- stage4_features %>%
+  mutate(
+    status_normalized = tolower(
+      trimws(as.character(complete_day_status))
+    )
+  ) %>%
+  filter(
+    status_normalized == "complete",
+    is.finite(traffic_out),
+    traffic_out > 0,
+    is.finite(transactions_cnt),
+    transactions_cnt > 0
+  )
+
+if (nrow(evaluation_data) == 0) {
+  stop("No eligible actual traffic records found.")
+}
+
+# ------------------------------------------------------------
+# 4. SELECT LATEST AVAILABLE MONTH
+# ------------------------------------------------------------
+
+available_months <- evaluation_data %>%
+  mutate(
+    evaluation_year = year(trans_date),
+    evaluation_month = month(trans_date)
+  ) %>%
+  count(
+    evaluation_year,
+    evaluation_month,
+    name = "Actual_Rows"
+  ) %>%
+  arrange(
+    desc(evaluation_year),
+    desc(evaluation_month)
+  )
+
+print(available_months, n = 12)
+
+EVALUATION_YEAR <- available_months$evaluation_year[1]
+EVALUATION_MONTH <- available_months$evaluation_month[1]
+
+evaluation_actual <- evaluation_data %>%
+  filter(
+    year(trans_date) == EVALUATION_YEAR,
+    month(trans_date) == EVALUATION_MONTH
+  )
+
+cat(
+  "\nEvaluation period:",
+  EVALUATION_YEAR,
+  sprintf("%02d", EVALUATION_MONTH),
+  "\n"
+)
+
+cat("Actual rows:", nrow(evaluation_actual), "\n")
+cat(
+  "Actual stores:",
+  n_distinct(evaluation_actual$ssc_store_number),
+  "\n"
+)
+
+# ------------------------------------------------------------
+# 5. CHECK DUPLICATE STORE-DATE RECORDS
+# ------------------------------------------------------------
+
+duplicate_keys <- evaluation_actual %>%
+  count(ssc_store_number, trans_date) %>%
+  filter(n > 1)
+
+if (nrow(duplicate_keys) > 0) {
+  stop(
+    "Duplicate store-date records found: ",
+    nrow(duplicate_keys)
+  )
+}
+
+# ------------------------------------------------------------
+# 6. APPLY SAVED MODEL 2 RECIPE
+# ------------------------------------------------------------
+
+evaluation_baked <- recipes::bake(
+  recipe_prep,
+  new_data = evaluation_actual
+)
+
+if (nrow(evaluation_baked) != nrow(evaluation_actual)) {
+  stop("Recipe bake changed the number of evaluation rows.")
+}
+
+# ------------------------------------------------------------
+# 7. PREDICT USING MODEL 2
+# ------------------------------------------------------------
+
+prediction_result <- predict(
+  model_fit,
+  new_data = evaluation_baked
+)
+
+if (
+  !".pred" %in% names(prediction_result) ||
+  any(!is.finite(prediction_result$.pred))
+) {
+  stop("Model 2 generated invalid predictions.")
+}
+
+# Reverse log transformation used during training
+accuracy_detail <- evaluation_actual %>%
+  transmute(
+    ssc_store_number,
+    trans_date,
+    banner,
+    transactions_cnt,
+    actual_traffic = traffic_out
+  ) %>%
+  bind_cols(prediction_result) %>%
+  mutate(
+    predicted_traffic = pmax(expm1(.pred), 0),
+    error = predicted_traffic - actual_traffic,
+    absolute_error = abs(error),
+    squared_error = error^2,
+    absolute_percentage_error =
+      absolute_error / actual_traffic * 100,
+    prediction_direction = case_when(
+      error < 0 ~ "UNDER",
+      error > 0 ~ "OVER",
+      TRUE ~ "EXACT"
+    )
+  ) %>%
+  select(-.pred)
+
+# ------------------------------------------------------------
+# 8. ACCURACY METRICS
+# ------------------------------------------------------------
+
+calculate_accuracy <- function(data) {
+
+  actual_total <- sum(data$actual_traffic, na.rm = TRUE)
+
+  predicted_total <- sum(data$predicted_traffic, na.rm = TRUE)
+
+  absolute_error_total <- sum(data$absolute_error, na.rm = TRUE)
+
+  if (actual_total <= 0) {
+    stop("Actual traffic total must be positive.")
+  }
+
+  tibble(
+    Rows = nrow(data),
+
+    Stores = n_distinct(data$ssc_store_number),
+
+    Actual_Traffic = round(actual_total, 2),
+
+    Predicted_Traffic = round(predicted_total, 2),
+
+    Traffic_Difference = round(
+      predicted_total - actual_total, 2
+    ),
+
+    MAE = round(
+      mean(data$absolute_error, na.rm = TRUE), 2
+    ),
+
+    RMSE = round(
+      sqrt(mean(data$squared_error, na.rm = TRUE)), 2
+    ),
+
+    WAPE_Percent = round(
+      absolute_error_total / actual_total * 100, 2
+    ),
+
+    Bias_Percent = round(
+      (predicted_total - actual_total) /
+        actual_total * 100, 2
+    ),
+
+    Within_10_Percent = round(
+      mean(
+        data$absolute_percentage_error <= 10,
+        na.rm = TRUE
+      ) * 100, 2
+    ),
+
+    Within_25_Percent = round(
+      mean(
+        data$absolute_percentage_error <= 25,
+        na.rm = TRUE
+      ) * 100, 2
+    )
+  )
+}
+
+# ------------------------------------------------------------
+# 9. OVERALL ACCURACY
+# ------------------------------------------------------------
+
+overall_accuracy <- calculate_accuracy(
+  accuracy_detail
+) %>%
+  mutate(
+    Level = "OVERALL",
+    Segment = "ALL",
+    .before = 1
+  )
+
+# ------------------------------------------------------------
+# 10. BRAND-LEVEL ACCURACY
+# ------------------------------------------------------------
+
+brand_accuracy <- accuracy_detail %>%
+  group_by(banner) %>%
+  group_modify(
+    ~ calculate_accuracy(.x)
+  ) %>%
+  ungroup() %>%
+  rename(Segment = banner) %>%
+  mutate(
+    Level = "BRAND",
+    .before = 1
+  )
+
+accuracy_summary <- bind_rows(
+  overall_accuracy,
+  brand_accuracy
+)
+
+print(accuracy_summary, n = Inf, width = Inf)
+
+# ------------------------------------------------------------
+# 11. SAVE REPORTS
+# ------------------------------------------------------------
+
+evaluation_period <- paste0(
+  EVALUATION_YEAR,
+  "_",
+  sprintf("%02d", EVALUATION_MONTH)
+)
+
+summary_file <- file.path(
+  OUTPUT_DIR,
+  paste0(
+    "stage4_model2_accuracy_",
+    evaluation_period,
+    "_summary.csv"
+  )
+)
+
+detail_file <- file.path(
+  OUTPUT_DIR,
+  paste0(
+    "stage4_model2_accuracy_",
+    evaluation_period,
+    "_detail.csv"
+  )
+)
+
+write_csv(accuracy_summary, summary_file)
+write_csv(accuracy_detail, detail_file)
+
+cat("\nSTAGE 4 MODEL 2 ACCURACY TEST COMPLETE\n")
+cat("Evaluation period:", evaluation_period, "\n")
+cat("Summary:", summary_file, "\n")
+cat("Detail:", detail_file, "\n")
 
-The company wants to know the daily customer traffic for all its stores.
 
-The problem is that some stores have no traffic data, and even stores with counters sometimes have missing daily readings.
 
-That's why the company built two models.
 
-# **2. First, where does the information come from?**
 
-Think of these files as different departments providing information to our project.
 
-**The important input files**
 
-**1.&#x20;**`full_traffic_history_storehours.csv`
 
-Contains historical traffic-counter readings: store, date, traffic in, traffic out and related data.
 
-This tells us which stores have recorded traffic readings.
 
-**2.&#x20;**`location_tbl.csv`
 
-Contains the company's store master list and store information, such as store number, banner, channel and opening/closing dates.
 
-This tells us which stores exist, including stores that have no traffic history.
-
-**3.&#x20;**`full_sales_and_transactions_merch_positive.csv`
-
-Contains store-level sales and transaction information.
-
-This provides useful information even when a store has no traffic counter.
-
-**4.&#x20;**`time_dimension_tbl.csv`
-
-Contains calendar information, including fiscal year, month, week and day.
-
-This helps create daily records for stores.
-
-These are the input files read by the scripts. The uploaded code shows their file paths, but does not document the upstream process that originally generates each source file.&#x20;
-
-output(10).txt
-
-
-
-# **3. Now imagine the project receives these 5 stores**
-
-Let's use a small example.
-
-| Store   | Has traffic counter? | Has sales data? |
-| ------- | -------------------- | --------------- |
-| Store A | Yes                  | Yes             |
-| Store B | Yes                  | Yes             |
-| Store C | Yes                  | Yes             |
-| Store D | No                   | Yes             |
-| Store E | No                   | Yes             |
-
-The project needs to produce daily traffic for all five stores.
-
-But there is a problem:
-
-- Store A has traffic readings for every day.
-- Store B has a counter, but some days have missing readings.
-- Store C has a counter, but some days have missing readings.
-- Store D has no counter.
-- Store E has no counter.
-
-How do we handle this?
-
-# **4. Script 3: Model 1 handles stores with counters**
-
-First, Script 3 reads the traffic history file.
-
-It identifies stores that have at least one positive historical `traffic_out` reading.
-
-For example:
-
-| Store | Historical traffic readings | Script 3 classification         |
-| ----- | --------------------------- | ------------------------------- |
-| A     | 100, 150, 200               | Counter store                   |
-| B     | 120, 0, 180                 | Counter store                   |
-| C     | 100, 0, 150                 | Counter store                   |
-| D     | No positive readings        | Not identified as counter store |
-| E     | No positive readings        | Not identified as counter store |
-
-Now Script 3 focuses on A, B and C.
-
-It creates a daily calendar for these stores and compares their traffic readings with their transaction information.
-
-For example:
-
-| Store | Date   | Transactions | Actual traffic |
-| ----- | ------ | ------------ | -------------- |
-| A     | Monday | 100          | 120            |
-| B     | Monday | 80           | Missing        |
-| C     | Monday | 90           | Missing        |
-
-The system identifies records that need traffic estimation using its missing-day rule.
-
-Then Model 1 predicts the missing traffic.
-
-**Script 3 output**
-
-Illustrative example
-
-| Store | Traffic | Status   |
-| ----- | ------- | -------- |
-| A     | 120     | complete |
-| B     | 95      | missing  |
-| C     | 110     | missing  |
-
-- `complete` = actual/complete counter-store record.
-- `missing` = traffic predicted by Model 1.
-- `complete_zero` = zero-transaction record retained separately.
-
-  Output CSV
-
-  `traff_tbl_all_w_missing_merch_3.21_w_FY25.csv`
-
-This is the important part: Script 3 does not process stores D and E as non-counter stores. It focuses on the counter-store population.
-
-# **5. Script 4: Model 2 handles stores without counters**
-
-Now comes the part you were struggling with.
-
-Script 4 needs to handle D and E.
-
-But how does it know D and E exist if they don't have traffic history?
-
-Remember the `location_tbl.csv` file?
-
-That file contains the company's store master list.
-
-Script 4 takes that complete list and removes stores already identified as counter stores.
-
-What remains is the list of eligible non-counter stores.
-
-For our example:
-
-**Company store master list**
-
-From `location_tbl.csv`
-
-Store A
-
-Store B
-
-Store C
-
-Store D
-
-Store E
-
-**Remove counter stores**
-
-Store A
-
-Store B
-
-Store C
-
-**Remaining eligible non-counter stores**
-
-Store D
-
-Store E
-
-This is the role of `anti_join()` in creating `no_traff_locs_tbl`.
-
-Now Script 4 creates daily records for D and E using:
-
-- Store information from `location_tbl.csv`.
-- Dates from `time_dimension_tbl.csv`.
-- Sales and transactions from the sales/transactions file.
-- Other features required by Model 2.
-
-It then uses the trained Model 2 to estimate traffic for eligible non-counter stores with transactions.
-
-For example:
-
-| Store | Transactions | Model 2 traffic |
-| ----- | ------------ | --------------- |
-| D     | 75           | 90              |
-| E     | 110          | 130             |
-
-These are estimated traffic values, not actual counter readings.
-
-# **6. Finally, Script 4 combines everything**
-
-This is the most important part of the entire story.
-
-Script 4 takes two groups of data:
-
-Input 1 — From Script 3
-
-**Counter stores**
-
-- Actual traffic readings.
-- Model 1 predicted missing traffic.
-- Zero-transaction records.
-
-Input 2 — Created inside Script 4
-
-**Non-counter stores**
-
-- Store information from the location master.
-- Sales and transaction data.
-- Model 2 predicted traffic.
-- Zero-transaction records.
-
-**Final combined traffic dataset**
-
-Traffic records for both counter and non-counter stores.
-
-**Final output files**
-
-- `traff_tbl_complete_missing_imputed_merch_pos_3_21_w_FY25.csv`
-- `cds_traffic.csv`
-- Timestamped update logs and sandbox update CSV.
-
-Script 4 also adds two important classifications:
-
-| Column                | Meaning                                                     |
-| --------------------- | ----------------------------------------------------------- |
-| `complete_day_status` | Describes the record's traffic status/provenance            |
-| `store_group`         | Describes whether the store is a counter or projected store |
-
-For `store_group`:
-
-- `traffic_store` = identified counter store.
-- `projected_store` = store not found in the counter-store list.
-
-One detail: Script 4 labels all non-counter daily records `imputed` before scoring. Zero-transaction records are excluded from Model 2 scoring but later added back. So `imputed` does not guarantee that Model 2 actually predicted every individual record.
-
-output(10).txt
-
-# **7. The entire project in one picture**
-
-**Input files**
-
-Traffic history + Store master + Sales/transactions + Calendar
-
-**Identify store populations**
-
-Traffic history identifies counter stores; location master supplies the full store list.
-
-**Script 3**
-
-Counter stores
-
-**Model 1**
-
-Predict missing daily traffic
-
-**Script 4**
-
-Non-counter stores
-
-**Model 2**
-
-Estimate daily traffic
-
-**Combine both populations**
-
-Final traffic dataset for all eligible stores
-
-**CDS traffic output**
-
-Traffic, store group and record status
-
-## **8. If you remember only five things**
-
-1. `full_traffic_history_storehours.csv` tells us which stores have recorded counter traffic.
-2. `location_tbl.csv` tells us which stores exist, including those without counter traffic.
-3. Script 3 uses Model 1 to fill missing traffic for identified counter stores.
-4. Script 4 finds eligible non-counter stores using the location master and uses Model 2 to estimate their traffic.
-5. Script 4 combines both populations and produces the final traffic output.
-
-
-
-
-
-
-
-
-
-
-There are two important columns in the pipeline: `complete_day_status` and `store_group`.
-
-### **1. Stage 3 output — Model 1**
-
-File: `traff_tbl_all_w_missing_merch_3.21_w_FY25.csv`
-
-| Column: `complete_day_status` | Meaning                                     |
-| ----------------------------- | ------------------------------------------- |
-| `complete`                    | Actual/complete counter traffic             |
-| `missing`                     | Predicted traffic by Model 1                |
-| `complete_zero`               | Zero-transaction record retained separately |
-
-Stage 3 uses `complete_day_status` to distinguish these records.
-
-### **2. Stage 4 output — Model 2 + combined data**
-
-File: `traff_tbl_complete_missing_imputed_merch_pos_3_21_w_FY25.csv`
-
-| Column                | Values            | Meaning                                                                 |
-| --------------------- | ----------------- | ----------------------------------------------------------------------- |
-| `complete_day_status` | `complete`        | Actual/complete counter traffic                                         |
-| `complete_day_status` | `missing`         | Model 1 prediction                                                      |
-| `complete_day_status` | `imputed`         | Non-counter record; may be Model 2 predicted or zero-transaction record |
-| `store_group`         | `traffic_store`   | Counter store                                                           |
-| `store_group`         | `projected_store` | Non-counter store                                                       |
-
-**Important distinction:**
-
-- `complete_day_status` tells you the record's status.
-- `store_group` tells you the store category.
-
-### **Quick reference**
-
-| Traffic type                        | `complete_day_status` | `store_group`     |
-| ----------------------------------- | --------------------- | ----------------- |
-| Actual counter traffic              | `complete`            | `traffic_store`   |
-| Model 1 prediction                  | `missing`             | `traffic_store`   |
-| Model 2 prediction                  | `imputed`             | `projected_store` |
-| Non-counter zero-transaction record | `imputed`             | `projected_store` |
-
-One limitation: `imputed` alone cannot confirm that Model 2 actually generated a prediction. The current script does not create a separate status value for that distinction.&#x20;
 
