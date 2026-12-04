@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
   push:
     branches:
-      - final-traffic-pipeline
+      - "**"
     paths:
       - "pipeline.py"
       - ".github/workflows/create_final_traffic_s3_modular_pipeline.yml"
@@ -311,8 +311,8 @@ jobs:
         run: |
           set -euo pipefail
 
-          execution_name="github-validation-%s-%s" \
-            "$(date -u +%Y%m%d-%H%M%S)" "${GITHUB_SHA:0:7}"
+          execution_name="$(printf 'github-validation-%s-%s' \
+            "$(date -u +%Y%m%d-%H%M%S)" "${GITHUB_SHA:0:7}")"
 
           execution_arn="$(
             aws sagemaker start-pipeline-execution \
