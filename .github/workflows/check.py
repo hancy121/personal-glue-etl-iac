@@ -1,110 +1,388 @@
-Yes. This is possible, and it is a sensible way to extend your Stage 4 SageMaker pipeline.
+#!/usr/bin/env python3
+"""
+Stage 4 - Daily validation report
 
-You can build a **Stage 4 pipeline followed by four validation/reporting activities**, with Python handling daily, weekly and yearly reports, and R handling monthly feature drift and model accuracy.
+Pipeline position:
+    Stage 4 Module 04 (CDS incremental export)
+        -> this script
+        -> daily_validation.csv
 
-## **1. Proposed pipeline architecture**
+Input:
+    The full Module 03 traffic output:
+    traff_tbl_complete_missing_imputed_merch_pos_3_21_w_FY25.csv
 
-**Stage 4 — Traffic Imputation**
+Do not use cds_traffic.csv as this report input. The daily report needs
+the full Stage 4 dataset, including banner and complete_day_status.
 
-Existing R modules 00–04
+Required columns:
+    banner, ssc_store_number, trans_date, traffic_out,
+    complete_day_status
 
-Produces final traffic output in S3
+Status meanings used by this report:
+    complete      : actual traffic
+    missing       : Stage 3 / Model 1 predicted traffic
+    imputed       : Stage 4 / Model 2 predicted traffic
+    complete_zero : zero-transaction counter-store record
 
-**Daily Validation — Python**
+Output:
+    /opt/ml/processing/output/daily_validation/daily_validation.csv
 
-Loads Stage 4 final output and generates daily report
+Set STAGE4_OUTPUT_CSV in the SageMaker ProcessingStep to the mounted
+CSV path from the preceding Stage 4 step.
+"""
 
-**Fiscal Period Checker — Python**
+from __future__ import annotations
 
-Checks the fiscal calendar
+import logging
+import os
+import sys
+from pathlib import Path
 
-Fiscal week?
+import numpy as np
+import pandas as pd
 
-Fiscal month?
 
-Fiscal year?
+# ---------------------------------------------------------------------
+# SAGEMAKER PATH CONFIGURATION
+# ---------------------------------------------------------------------
 
-**Weekly**
+STAGE4_OUTPUT_CSV = Path(
+    os.environ.get(
+        "STAGE4_OUTPUT_CSV",
+        "/opt/ml/processing/input/stage4-output/"
+        "traff_tbl_complete_missing_imputed_merch_pos_3_21_w_FY25.csv",
+    )
+)
 
-Python
+REPORT_OUTPUT_DIR = Path(
+    os.environ.get(
+        "DAILY_VALIDATION_OUTPUT_DIR",
+        "/opt/ml/processing/output/daily_validation",
+    )
+)
 
-Weekly validation and report
+REPORT_FILE_NAME = os.environ.get(
+    "DAILY_REPORT_FILE_NAME",
+    "daily_validation.csv",
+)
 
-**Monthly**
+# Optional. If supplied, report only this date (YYYY-MM-DD).
+# If not supplied, generate one daily row per brand/date in the input.
+STAGE4_RUN_DATE = os.environ.get("STAGE4_RUN_DATE", "").strip()
 
-R
 
-Feature drift, model accuracy and report
+# ---------------------------------------------------------------------
+# LOGGING
+# ---------------------------------------------------------------------
 
-**Yearly**
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s | %(levelname)s | %(message)s",
+    handlers=[logging.StreamHandler(sys.stdout)],
+)
+logger = logging.getLogger("stage4_daily_validation")
 
-Python
 
-YoY validation and report
+# ---------------------------------------------------------------------
+# INPUT VALIDATION
+# ---------------------------------------------------------------------
 
-**S3 — Validation Reports**
+REQUIRED_COLUMNS = {
+    "banner",
+    "ssc_store_number",
+    "trans_date",
+    "traffic_out",
+    "complete_day_status",
+}
 
-Daily / Weekly / Monthly / YoY report outputs
+VALID_STATUSES = {
+    "complete",
+    "missing",
+    "imputed",
+    "complete_zero",
+}
 
-## **2. What each node will do**
 
-| Node                  | Language | Responsibility                                               |
-| --------------------- | -------- | ------------------------------------------------------------ |
-| Stage 4               | R        | Generate final imputed traffic                               |
-| Daily validation      | Python   | Validate daily output and generate daily report              |
-| Fiscal period checker | Python   | Determine whether weekly, monthly or yearly reporting is due |
-| Weekly validation     | Python   | Generate weekly report                                       |
-| Monthly validation    | R        | Calculate feature drift, model accuracy and monthly report   |
-| YoY validation        | Python   | Compare current-year and previous-year traffic               |
+def load_stage4_output(input_path: Path) -> pd.DataFrame:
+    """Load and validate the full Stage 4 Module 03 output."""
 
-## **3. How the fiscal checker should work**
+    if not input_path.is_file():
+        raise FileNotFoundError(
+            f"Stage 4 final CSV was not found: {input_path}. "
+            "Mount the preceding Stage 4 output in this ProcessingStep "
+            "and set STAGE4_OUTPUT_CSV to its container path."
+        )
 
-The checker should use your actual fiscal calendar, not simply assume that the last calendar day of a month or year is the reporting boundary.
+    if input_path.stat().st_size == 0:
+        raise ValueError(f"Stage 4 final CSV is empty: {input_path}")
 
-For example:
+    logger.info("Reading Stage 4 output: %s", input_path)
+    df = pd.read_csv(input_path, low_memory=False)
 
-```
-def check_fiscal_period(run_date, fiscal_calendar):    fiscal_week = fiscal_calendar.is_fiscal_week_end(run_date)    fiscal_month = fiscal_calendar.is_fiscal_month_end(run_date)    fiscal_year = fiscal_calendar.is_fiscal_year_end(run_date)    return {        "weekly": fiscal_week,        "monthly": fiscal_month,        "yearly": fiscal_year    }
-```
+    if df.empty:
+        raise ValueError("Stage 4 final CSV contains no records.")
 
-This is illustrative code. We need to connect it to your actual fiscal calendar.
+    missing_columns = sorted(REQUIRED_COLUMNS - set(df.columns))
+    if missing_columns:
+        raise ValueError(
+            "Stage 4 final CSV is missing required columns: "
+            f"{missing_columns}. Available columns: {list(df.columns)}"
+        )
 
-The three checks should be independent. A fiscal year-end may also be a fiscal month-end and fiscal week-end, so multiple reports may be generated on the same run.
+    # Module 03 writes CSV with write.csv(), which includes a row-name
+    # column by default. It is intentionally ignored by this report.
+    df = df.copy()
 
-## **4. Important implementation decisions**
+    df["banner"] = df["banner"].astype("string").str.strip()
+    df["ssc_store_number"] = (
+        df["ssc_store_number"].astype("string").str.strip()
+    )
+    df["trans_date"] = pd.to_datetime(
+        df["trans_date"], errors="coerce"
+    ).dt.normalize()
+    df["traffic_out"] = pd.to_numeric(
+        df["traffic_out"], errors="coerce"
+    )
+    df["complete_day_status"] = (
+        df["complete_day_status"]
+        .astype("string")
+        .str.strip()
+        .str.lower()
+        .str.replace(r"[\s-]+", "_", regex=True)
+    )
 
-There are four things we should get right:
+    if df["banner"].isna().any() or df["banner"].eq("").any():
+        raise ValueError("Stage 4 output contains blank banner values.")
 
-1. **One common input:** All validation nodes should read the same completed Stage 4 run, not independently fetch different versions of the output.
-2. **Run-date awareness:** Reports should use the latest successful Stage 4 run date, not the computer's current date.
-3. **Conditional execution:** Weekly, monthly and yearly nodes should run only when their respective fiscal period closes.
-4. **Failure isolation:** If monthly validation fails, it should not erase or invalidate an already generated daily report.
+    if (
+        df["ssc_store_number"].isna().any()
+        or df["ssc_store_number"].eq("").any()
+    ):
+        raise ValueError("Stage 4 output contains blank store identifiers.")
 
-One more point: monthly model accuracy requires actual traffic to be available for the relevant prediction dates. We must distinguish between predictions that have matured enough to compare with actuals and predictions that are still awaiting actual traffic.
+    invalid_dates = int(df["trans_date"].isna().sum())
+    if invalid_dates:
+        raise ValueError(
+            f"{invalid_dates:,} rows have invalid trans_date values."
+        )
 
-## **5. How I would implement it in SageMaker**
+    invalid_traffic = (
+        df["traffic_out"].isna()
+        | ~np.isfinite(df["traffic_out"].to_numpy(dtype=float))
+    )
+    if invalid_traffic.any():
+        raise ValueError(
+            f"{int(invalid_traffic.sum()):,} rows have missing or "
+            "non-finite traffic_out values."
+        )
 
-Keep the nodes separate:
+    observed_statuses = set(df["complete_day_status"].dropna().unique())
+    unexpected_statuses = sorted(observed_statuses - VALID_STATUSES)
+    if unexpected_statuses:
+        raise ValueError(
+            "Unexpected complete_day_status values: "
+            f"{unexpected_statuses}. Expected: {sorted(VALID_STATUSES)}"
+        )
 
-- `daily_validation.py`
-- `fiscal_period_checker.py`
-- `weekly_validation.py`
-- `monthly_validation.R`
-- `yoy_validation.py`
+    if df["complete_day_status"].isna().any():
+        raise ValueError("Stage 4 output contains blank status values.")
 
-Connect them through your existing SageMaker Pipeline orchestration. The checker can control which downstream steps execute.
+    # One record per brand/store/date is required for store-day counts.
+    duplicate_mask = df.duplicated(
+        subset=["banner", "ssc_store_number", "trans_date"],
+        keep=False,
+    )
+    if duplicate_mask.any():
+        examples = (
+            df.loc[
+                duplicate_mask,
+                ["banner", "ssc_store_number", "trans_date"],
+            ]
+            .head(10)
+            .astype(str)
+            .to_dict("records")
+        )
+        raise ValueError(
+            f"Found {int(duplicate_mask.sum()):,} duplicate "
+            "brand/store/date rows. Daily store-day metrics would be "
+            f"incorrect. Example duplicate keys: {examples}"
+        )
 
-## **6. Recommended implementation order**
+    logger.info("Loaded %s rows.", f"{len(df):,}")
+    logger.info(
+        "Input date range: %s to %s",
+        df["trans_date"].min().date(),
+        df["trans_date"].max().date(),
+    )
+    logger.info("Brands found: %s", df["banner"].nunique())
 
-I would build them in this order:
+    return df
 
-1. Daily validation in Python.
-2. Fiscal period checker in Python.
-3. Weekly validation in Python.
-4. Monthly validation in R.
-5. YoY validation in Python.
-6. Integrate everything into the SageMaker pipeline.
 
-**One question before we start:** Do you already have a fiscal calendar file in S3 that identifies fiscal week-end, fiscal month-end and fiscal year-end dates?
+# ---------------------------------------------------------------------
+# DAILY REPORT
+# ---------------------------------------------------------------------
 
-That file determines how the conditional execution will work.
+def build_daily_report(df: pd.DataFrame) -> pd.DataFrame:
+    """
+    Generate one row per brand and date.
+
+    Received stores = stores with actual (complete) or complete_zero
+    records. Predicted rows are not counted as received source records.
+    """
+
+    report_rows: list[dict] = []
+
+    grouped = df.groupby(
+        ["banner", "trans_date"],
+        sort=True,
+        dropna=False,
+    )
+
+    for (brand, report_date), group in grouped:
+        status = group["complete_day_status"]
+
+        actual_mask = status.eq("complete")
+        model1_prediction_mask = status.eq("missing")
+        model2_prediction_mask = status.eq("imputed")
+        predicted_mask = model1_prediction_mask | model2_prediction_mask
+        complete_zero_mask = status.eq("complete_zero")
+
+        received_mask = actual_mask | complete_zero_mask
+
+        total_stores = int(group["ssc_store_number"].nunique())
+        received_stores = int(
+            group.loc[received_mask, "ssc_store_number"].nunique()
+        )
+
+        actual_traffic = float(
+            group.loc[actual_mask, "traffic_out"].sum()
+        )
+        predicted_traffic = float(
+            group.loc[predicted_mask, "traffic_out"].sum()
+        )
+        final_traffic = float(group["traffic_out"].sum())
+
+        report_rows.append(
+            {
+                "brand": str(brand),
+                "date": pd.Timestamp(report_date).date().isoformat(),
+                "total_stores": total_stores,
+                "received_stores": received_stores,
+                "total_store_days": int(len(group)),
+                "missing_store_days": int(predicted_mask.sum()),
+                "actual_rows": int(actual_mask.sum()),
+                "predicted_rows": int(predicted_mask.sum()),
+                "complete_zero_rows": int(complete_zero_mask.sum()),
+                "actual_traffic": round(actual_traffic, 2),
+                "predicted_traffic": round(predicted_traffic, 2),
+                "final_traffic": round(final_traffic, 2),
+                "avg_traffic": (
+                    round(final_traffic / total_stores, 2)
+                    if total_stores
+                    else 0.0
+                ),
+            }
+        )
+
+    columns = [
+        "brand",
+        "date",
+        "total_stores",
+        "received_stores",
+        "total_store_days",
+        "missing_store_days",
+        "actual_rows",
+        "predicted_rows",
+        "complete_zero_rows",
+        "actual_traffic",
+        "predicted_traffic",
+        "final_traffic",
+        "avg_traffic",
+    ]
+
+    report = pd.DataFrame(report_rows, columns=columns)
+
+    if report.empty:
+        raise ValueError("Daily report contains no rows.")
+
+    return report.sort_values(
+        ["date", "brand"],
+        kind="stable",
+    ).reset_index(drop=True)
+
+
+# ---------------------------------------------------------------------
+# SAVE REPORT
+# ---------------------------------------------------------------------
+
+def save_daily_report(report: pd.DataFrame) -> Path:
+    REPORT_OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    output_path = REPORT_OUTPUT_DIR / REPORT_FILE_NAME
+
+    report.to_csv(output_path, index=False)
+
+    if not output_path.is_file() or output_path.stat().st_size == 0:
+        raise RuntimeError("Daily report was not written successfully.")
+
+    logger.info("Daily report saved: %s", output_path)
+    return output_path
+
+
+# ---------------------------------------------------------------------
+# MAIN
+# ---------------------------------------------------------------------
+
+def main() -> None:
+    logger.info("=" * 65)
+    logger.info("STAGE 4 DAILY VALIDATION STARTED")
+    logger.info("=" * 65)
+
+    stage4_df = load_stage4_output(STAGE4_OUTPUT_CSV)
+
+    if STAGE4_RUN_DATE:
+        selected_date = pd.to_datetime(
+            STAGE4_RUN_DATE, errors="raise"
+        ).normalize()
+
+        stage4_df = stage4_df.loc[
+            stage4_df["trans_date"].eq(selected_date)
+        ].copy()
+
+        if stage4_df.empty:
+            raise ValueError(
+                f"No Stage 4 records found for run date "
+                f"{selected_date.date()}."
+            )
+
+        logger.info("Reporting date: %s", selected_date.date())
+    else:
+        logger.info(
+            "Generating daily reports for all dates in the Stage 4 output."
+        )
+
+    report = build_daily_report(stage4_df)
+    report_path = save_daily_report(report)
+
+    logger.info("-" * 65)
+    logger.info("DAILY REPORT SUMMARY")
+    logger.info("Report rows: %s", f"{len(report):,}")
+    logger.info("Brands: %s", report["brand"].nunique())
+    logger.info("Dates: %s", report["date"].nunique())
+    logger.info("Actual rows: %s", f"{report['actual_rows'].sum():,}")
+    logger.info("Predicted rows: %s", f"{report['predicted_rows'].sum():,}")
+    logger.info(
+        "Complete-zero rows: %s",
+        f"{report['complete_zero_rows'].sum():,}",
+    )
+    logger.info("Report: %s", report_path)
+    logger.info("STAGE 4 DAILY VALIDATION COMPLETED")
+    logger.info("=" * 65)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception:
+        logger.exception("STAGE 4 DAILY VALIDATION FAILED")
+        raise
