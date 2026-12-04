@@ -1,518 +1,1210 @@
-#!/usr/bin/env python3
-"""
-Stage 4 - Weekly validation report
+import json
+import boto3
 
-Generates one row per brand and fiscal week using:
-  - Stage 4 Module 03 final traffic output
-  - Existing fiscal calendar: time_dimension_tbl.csv
-
-The report follows the daily validation metric structure, aggregated
-across each fiscal week.
-
-Required Stage 4 columns:
-  banner, ssc_store_number, trans_date, traffic_out, complete_day_status
-
-Required fiscal calendar columns:
-  trans_date, fiscal_year, fiscal_week
-
-Output:
-  /opt/ml/processing/output/weekly_validation/weekly_validation.csv
-"""
-
-from __future__ import annotations
-
-import logging
-import os
-import sys
-from pathlib import Path
-
-import numpy as np
-import pandas as pd
+from sagemaker.processing import (
+    ProcessingInput,
+    ProcessingOutput,
+    Processor,
+)
+from sagemaker.workflow.conditions import ConditionEquals
+from sagemaker.workflow.condition_step import ConditionStep
+from sagemaker.workflow.execution_variables import ExecutionVariables
+from sagemaker.workflow.functions import Join, JsonGet
+from sagemaker.workflow.pipeline import Pipeline
+from sagemaker.workflow.pipeline_context import PipelineSession
+from sagemaker.workflow.properties import PropertyFile
+from sagemaker.workflow.steps import CacheConfig, ProcessingStep
 
 
-# ---------------------------------------------------------------------
-# SAGEMAKER PATH CONFIGURATION
-# ---------------------------------------------------------------------
+# =============================================================================
+# CONFIGURATION
+# =============================================================================
 
-STAGE4_OUTPUT_CSV = Path(
-    os.environ.get(
-        "STAGE4_OUTPUT_CSV",
-        "/opt/ml/processing/input/stage4_final/"
-        "traff_tbl_complete_missing_imputed_merch_pos_3_21_w_FY25.csv",
-    )
+ROLE_ARN = (
+    "arn:aws:iam::992382587872:"
+    "role/signet-ea-pricing-models-sagemaker-role"
 )
 
-FISCAL_CALENDAR_CSV = Path(
-    os.environ.get(
-        "FISCAL_CALENDAR_CSV",
-        "/opt/ml/processing/input/reference_data/time_dimension_tbl.csv",
-    )
+REGION = "us-east-2"
+
+IMAGE_URI = (
+    "992382587872.dkr.ecr.us-east-2.amazonaws.com/"
+    "ea-fleet-analysis-final-traffic:latest"
 )
 
-REPORT_OUTPUT_DIR = Path(
-    os.environ.get(
-        "WEEKLY_VALIDATION_OUTPUT_DIR",
-        "/opt/ml/processing/output/weekly_validation",
-    )
+# This is a separate pipeline. It does not replace the existing pipeline.
+PIPELINE_NAME = "final-traffic-validation-pipeline"
+
+DEFAULT_BUCKET = "analytics-ea-ds-dev"
+
+PROCESSING_INSTANCE_TYPE = "ml.m5.4xlarge"
+PROCESSING_VOLUME_GB = 150
+PROCESSING_TIMEOUT_SECONDS = 28800
+
+# True:
+# - Creates the SageMaker pipeline graph.
+# - Does not require the future validation scripts in S3.
+# - Validation steps use placeholder commands.
+# - Do not execute the pipeline in this mode.
+#
+# False:
+# - Requires the real validation scripts in S3.
+# - Validation steps execute the real scripts.
+PREVIEW_ONLY = False
+
+
+# =============================================================================
+# S3 LOCATIONS
+# =============================================================================
+
+CODE_S3_URI = (
+    "s3://analytics-ea-ds-dev/"
+    "ELASTICITY/Final_Traffic_Pipeline/Code/"
 )
 
-REPORT_FILE_NAME = os.environ.get(
-    "WEEKLY_REPORT_FILE_NAME",
-    "weekly_validation.csv",
+REFERENCE_DATA_S3_URI = (
+    "s3://analytics-ea-ds-dev/"
+    "ELASTICITY/Traffic_Model_Backfill/datasets/"
 )
 
-# Optional. If supplied, only fiscal weeks containing this date are reported.
-# Normally leave unset to report all fiscal weeks in the Stage 4 output.
-STAGE4_RUN_DATE = os.environ.get("STAGE4_RUN_DATE", "").strip()
-
-
-# ---------------------------------------------------------------------
-# LOGGING
-# ---------------------------------------------------------------------
-
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s | %(levelname)s | %(message)s",
-    handlers=[logging.StreamHandler(sys.stdout)],
+STAGE2_OUTPUT_S3_URI = (
+    "s3://analytics-ea-ds-dev/"
+    "ELASTICITY/Imputed_Traffic_Model/rds/"
 )
-logger = logging.getLogger("stage4_weekly_validation")
+
+STAGE3_OUTPUT_S3_URI = (
+    "s3://analytics-ea-ds-dev/"
+    "ELASTICITY/Missing_Days_Imputation/output/output/"
+    "traff_tbl_all_w_missing_merch_3.21_w_FY25.csv"
+)
+
+PREVIOUS_OUTPUT_S3_URI = (
+    "s3://analytics-ea-ds-dev/"
+    "ELASTICITY/Imputed_Traffic_Model/"
+    "datasets/10-21_Dropoff/"
+)
+
+# Separate root for the new pipeline.
+RUNS_S3_ROOT = (
+    "s3://analytics-ea-ds-dev/"
+    "ELASTICITY/Final_Traffic_Pipeline/"
+    "s3-modular-validation-runs"
+)
 
 
-# ---------------------------------------------------------------------
-# INPUT VALIDATION
-# ---------------------------------------------------------------------
+# =============================================================================
+# REQUIRED STAGE 2 ARTIFACTS
+# =============================================================================
 
-REQUIRED_STAGE4_COLUMNS = {
-    "banner",
-    "ssc_store_number",
-    "trans_date",
-    "traffic_out",
-    "complete_day_status",
+STAGE2_REQUIRED_OBJECTS = [
+    (
+        STAGE2_OUTPUT_S3_URI
+        + "official_imputed_model_Q4_2025_update_1.2.26_v2.json"
+    ),
+    (
+        STAGE2_OUTPUT_S3_URI
+        + "imputed_traffic_recipe_prep.rds"
+    ),
+    (
+        STAGE2_OUTPUT_S3_URI
+        + "transaction_converter_12.09.25.rds"
+    ),
+]
+
+
+# =============================================================================
+# STAGE 4 MODULES
+# =============================================================================
+
+STAGE4_MODULES = [
+    (
+        "Stage4PackagesAndConfiguration",
+        "00_packages_and_configuration.R",
+    ),
+    (
+        "Stage4SetupAndDataImport",
+        "01_setup_and_data_import.R.R",
+    ),
+    (
+        "Stage4FeatureEngineeringAndRecipe",
+        "02_feature_engineering_and_recipe.R.R",
+    ),
+    (
+        "Stage4ModelScoringAndOutput",
+        "03_model_scoring_and_output.R.R",
+    ),
+    (
+        "Stage4CdsIncrementalExport",
+        "04_cds_incremental_export.R.R",
+    ),
+]
+
+
+# =============================================================================
+# FUTURE VALIDATION MODULES
+# =============================================================================
+
+VALIDATION_MODULES = {
+    "daily": "daily_validation.py",
+    "checker": "fiscal_period_checker.py",
+    "weekly": "weekly_validation.py",
+    "monthly": "monthly_validation.R",
+    "yearly": "yoy_validation.py",
 }
 
-REQUIRED_CALENDAR_COLUMNS = {
-    "trans_date",
-    "fiscal_year",
-    "fiscal_week",
-}
 
-VALID_STATUSES = {
-    "complete",
-    "missing",
-    "imputed",
-    "complete_zero",
-}
+# =============================================================================
+# AWS AND SAGEMAKER SESSION
+# =============================================================================
+
+boto_session = boto3.Session(
+    region_name=REGION
+)
+
+s3_client = boto_session.client(
+    "s3"
+)
+
+sagemaker_client = boto_session.client(
+    "sagemaker"
+)
+
+pipeline_session = PipelineSession(
+    boto_session=boto_session,
+    sagemaker_client=sagemaker_client,
+    default_bucket=DEFAULT_BUCKET,
+)
+
+cache_config = CacheConfig(
+    enable_caching=False
+)
 
 
-def load_stage4_output(input_path: Path) -> pd.DataFrame:
-    """Load and validate the full Stage 4 Module 03 output."""
+# =============================================================================
+# S3 HELPERS
+# =============================================================================
 
-    if not input_path.is_file():
-        raise FileNotFoundError(
-            f"Stage 4 final CSV was not found: {input_path}. "
-            "Check the stage4-final-output ProcessingInput mount."
-        )
+def split_s3_uri(s3_uri):
+    """Split an S3 URI into bucket and key."""
 
-    if input_path.stat().st_size == 0:
-        raise ValueError(f"Stage 4 final CSV is empty: {input_path}")
-
-    logger.info("Reading Stage 4 output: %s", input_path)
-    df = pd.read_csv(input_path, low_memory=False)
-
-    if df.empty:
-        raise ValueError("Stage 4 final CSV contains no records.")
-
-    missing_columns = sorted(REQUIRED_STAGE4_COLUMNS - set(df.columns))
-    if missing_columns:
+    if not s3_uri.startswith("s3://"):
         raise ValueError(
-            "Stage 4 final CSV is missing required columns: "
-            f"{missing_columns}. Available columns: {list(df.columns)}"
+            f"Invalid S3 URI: {s3_uri}"
         )
 
-    df = df.copy()
-    df["banner"] = df["banner"].astype("string").str.strip()
-    df["ssc_store_number"] = (
-        df["ssc_store_number"].astype("string").str.strip()
-    )
-    df["trans_date"] = pd.to_datetime(
-        df["trans_date"], errors="coerce"
-    ).dt.normalize()
-    df["traffic_out"] = pd.to_numeric(
-        df["traffic_out"], errors="coerce"
-    )
-    df["complete_day_status"] = (
-        df["complete_day_status"]
-        .astype("string")
-        .str.strip()
-        .str.lower()
-        .str.replace(r"[\s-]+", "_", regex=True)
+    path = s3_uri[len("s3://"):]
+
+    parts = path.split(
+        "/",
+        1,
     )
 
-    if df["banner"].isna().any() or df["banner"].eq("").any():
-        raise ValueError("Stage 4 output contains blank banner values.")
+    bucket = parts[0]
 
-    if (
-        df["ssc_store_number"].isna().any()
-        or df["ssc_store_number"].eq("").any()
-    ):
-        raise ValueError("Stage 4 output contains blank store identifiers.")
-
-    invalid_dates = int(df["trans_date"].isna().sum())
-    if invalid_dates:
-        raise ValueError(
-            f"{invalid_dates:,} rows have invalid trans_date values."
-        )
-
-    invalid_traffic = (
-        df["traffic_out"].isna()
-        | ~np.isfinite(df["traffic_out"].to_numpy(dtype=float))
+    key = (
+        parts[1]
+        if len(parts) > 1
+        else ""
     )
-    if invalid_traffic.any():
-        raise ValueError(
-            f"{int(invalid_traffic.sum()):,} rows have missing or "
-            "non-finite traffic_out values."
-        )
 
-    if df["complete_day_status"].isna().any():
-        raise ValueError("Stage 4 output contains blank status values.")
+    return bucket, key
 
-    observed_statuses = set(df["complete_day_status"].unique())
-    unexpected_statuses = sorted(observed_statuses - VALID_STATUSES)
-    if unexpected_statuses:
-        raise ValueError(
-            "Unexpected complete_day_status values: "
-            f"{unexpected_statuses}. Expected: {sorted(VALID_STATUSES)}"
-        )
 
-    duplicate_mask = df.duplicated(
-        subset=["banner", "ssc_store_number", "trans_date"],
-        keep=False,
+def validate_s3_object(
+    s3_uri,
+    description,
+):
+    """Confirm that a required S3 object exists and is nonempty."""
+
+    bucket, key = split_s3_uri(
+        s3_uri
     )
-    if duplicate_mask.any():
-        examples = (
-            df.loc[
-                duplicate_mask,
-                ["banner", "ssc_store_number", "trans_date"],
-            ]
-            .head(10)
-            .astype(str)
-            .to_dict("records")
-        )
+
+    key = key.rstrip("/")
+
+    if not key:
         raise ValueError(
-            f"Found {int(duplicate_mask.sum()):,} duplicate "
-            "brand/store/date rows. Weekly store-day metrics would be "
-            f"incorrect. Example duplicate keys: {examples}"
+            f"{description} has no S3 object key."
         )
 
-    logger.info("Loaded %s Stage 4 rows.", f"{len(df):,}")
-    logger.info(
-        "Stage 4 date range: %s to %s",
-        df["trans_date"].min().date(),
-        df["trans_date"].max().date(),
+    response = s3_client.head_object(
+        Bucket=bucket,
+        Key=key,
     )
-    return df
 
-
-def load_fiscal_calendar(input_path: Path) -> pd.DataFrame:
-    """Load the existing fiscal calendar used by Stage 4 Module 00."""
-
-    if not input_path.is_file():
-        raise FileNotFoundError(
-            f"Fiscal calendar CSV was not found: {input_path}. "
-            "Check that time_dimension_tbl.csv exists under "
-            "REFERENCE_DATA_S3_URI and is mounted as reference_data."
-        )
-
-    if input_path.stat().st_size == 0:
-        raise ValueError(f"Fiscal calendar CSV is empty: {input_path}")
-
-    logger.info("Reading fiscal calendar: %s", input_path)
-    calendar = pd.read_csv(input_path, low_memory=False)
-
-    missing_columns = sorted(
-        REQUIRED_CALENDAR_COLUMNS - set(calendar.columns)
+    object_size = response.get(
+        "ContentLength",
+        0,
     )
-    if missing_columns:
-        raise ValueError(
-            "Fiscal calendar is missing required columns: "
-            f"{missing_columns}. Available columns: {list(calendar.columns)}"
+
+    if object_size <= 0:
+        raise RuntimeError(
+            f"{description} is empty: {s3_uri}"
         )
 
-    calendar = calendar[
-        ["trans_date", "fiscal_year", "fiscal_week"]
-    ].copy()
+    print(
+        f"Validated {description}: "
+        f"{s3_uri} "
+        f"({object_size:,} bytes)"
+    )
 
-    calendar["trans_date"] = pd.to_datetime(
-        calendar["trans_date"], errors="coerce"
-    ).dt.normalize()
-
-    if calendar["trans_date"].isna().any():
-        raise ValueError("Fiscal calendar contains invalid trans_date values.")
-
-    for column in ("fiscal_year", "fiscal_week"):
-        calendar[column] = calendar[column].astype("string").str.strip()
-        if calendar[column].isna().any() or calendar[column].eq("").any():
-            raise ValueError(
-                f"Fiscal calendar contains blank {column} values."
-            )
-
-    duplicate_mask = calendar["trans_date"].duplicated(keep=False)
-    if duplicate_mask.any():
-        examples = (
-            calendar.loc[duplicate_mask, "trans_date"]
-            .drop_duplicates()
-            .head(10)
-            .dt.strftime("%Y-%m-%d")
-            .tolist()
-        )
-        raise ValueError(
-            "Fiscal calendar has duplicate trans_date values. "
-            f"Examples: {examples}"
-        )
-
-    return calendar
+    return object_size
 
 
-# ---------------------------------------------------------------------
-# WEEKLY REPORT
-# ---------------------------------------------------------------------
-
-def build_weekly_report(
-    stage4: pd.DataFrame,
-    calendar: pd.DataFrame,
-) -> pd.DataFrame:
+def validate_runtime_code():
     """
-    Generate one row per brand and fiscal year/week.
+    Validate Stage 4 modules now.
 
-    Store counts are distinct stores across the fiscal week.
-    Store-day and row counts are summed across the dates in that week.
-    Received stores are stores with at least one complete or complete_zero
-    record during the week.
+    Validate future report scripts only when PREVIEW_ONLY is False.
     """
 
-    calendar_columns = calendar[
-        ["trans_date", "fiscal_year", "fiscal_week"]
-    ].copy()
-
-    merged = stage4.merge(
-        calendar_columns,
-        on="trans_date",
-        how="left",
-        validate="many_to_one",
-        indicator=True,
+    bucket, prefix = split_s3_uri(
+        CODE_S3_URI
     )
 
-    unmatched_dates = merged["_merge"].eq("left_only")
-    if unmatched_dates.any():
-        examples = (
-            merged.loc[unmatched_dates, "trans_date"]
-            .drop_duplicates()
-            .head(10)
-            .dt.strftime("%Y-%m-%d")
-            .tolist()
-        )
-        raise ValueError(
-            f"{int(unmatched_dates.sum()):,} Stage 4 rows have dates "
-            "missing from the fiscal calendar. Example dates: "
-            f"{examples}"
-        )
+    prefix = prefix.rstrip("/")
 
-    merged = merged.drop(columns=["_merge"])
-
-    if STAGE4_RUN_DATE:
-        selected_date = pd.to_datetime(
-            STAGE4_RUN_DATE, errors="raise"
-        ).normalize()
-
-        selected_rows = merged.loc[
-            merged["trans_date"].eq(selected_date)
-        ]
-
-        if selected_rows.empty:
-            raise ValueError(
-                f"No Stage 4 records found for run date "
-                f"{selected_date.date()}."
-            )
-
-        selected_keys = selected_rows[
-            ["fiscal_year", "fiscal_week"]
-        ].drop_duplicates()
-
-        merged = merged.merge(
-            selected_keys,
-            on=["fiscal_year", "fiscal_week"],
-            how="inner",
-            validate="many_to_one",
-        )
-
-        logger.info(
-            "Reporting fiscal week(s) containing %s.",
-            selected_date.date(),
-        )
-    else:
-        logger.info(
-            "Generating weekly reports for all fiscal weeks in Stage 4 output."
-        )
-
-    # Get the full fiscal week boundaries from the calendar, not just the
-    # dates present in the Stage 4 output.
-    week_boundaries = (
-        calendar.groupby(
-            ["fiscal_year", "fiscal_week"],
-            as_index=False,
-            sort=True,
-        )
-        .agg(
-            week_start=("trans_date", "min"),
-            week_end=("trans_date", "max"),
-        )
-    )
-
-    merged = merged.merge(
-        week_boundaries,
-        on=["fiscal_year", "fiscal_week"],
-        how="left",
-        validate="many_to_one",
-    )
-
-    report_rows: list[dict] = []
-
-    grouped = merged.groupby(
-        ["banner", "fiscal_year", "fiscal_week", "week_start", "week_end"],
-        sort=True,
-        dropna=False,
-    )
-
-    for (brand, fiscal_year, fiscal_week, week_start, week_end), group in grouped:
-        status = group["complete_day_status"]
-
-        actual_mask = status.eq("complete")
-        model1_prediction_mask = status.eq("missing")
-        model2_prediction_mask = status.eq("imputed")
-        predicted_mask = model1_prediction_mask | model2_prediction_mask
-        complete_zero_mask = status.eq("complete_zero")
-        received_mask = actual_mask | complete_zero_mask
-
-        total_stores = int(group["ssc_store_number"].nunique())
-        received_stores = int(
-            group.loc[received_mask, "ssc_store_number"].nunique()
-        )
-
-        actual_traffic = float(group.loc[actual_mask, "traffic_out"].sum())
-        predicted_traffic = float(
-            group.loc[predicted_mask, "traffic_out"].sum()
-        )
-        final_traffic = float(group["traffic_out"].sum())
-
-        report_rows.append(
-            {
-                "brand": str(brand),
-                "fiscal_year": str(fiscal_year),
-                "fiscal_week": str(fiscal_week),
-                "week_start": pd.Timestamp(week_start).date().isoformat(),
-                "week_end": pd.Timestamp(week_end).date().isoformat(),
-                "total_stores": total_stores,
-                "received_stores": received_stores,
-                "total_store_days": int(len(group)),
-                "missing_store_days": int(predicted_mask.sum()),
-                "actual_rows": int(actual_mask.sum()),
-                "predicted_rows": int(predicted_mask.sum()),
-                "complete_zero_rows": int(complete_zero_mask.sum()),
-                "actual_traffic": round(actual_traffic, 2),
-                "predicted_traffic": round(predicted_traffic, 2),
-                "final_traffic": round(final_traffic, 2),
-                "avg_traffic": (
-                    round(final_traffic / total_stores, 2)
-                    if total_stores
-                    else 0.0
-                ),
-            }
-        )
-
-    columns = [
-        "brand",
-        "fiscal_year",
-        "fiscal_week",
-        "week_start",
-        "week_end",
-        "total_stores",
-        "received_stores",
-        "total_store_days",
-        "missing_store_days",
-        "actual_rows",
-        "predicted_rows",
-        "complete_zero_rows",
-        "actual_traffic",
-        "predicted_traffic",
-        "final_traffic",
-        "avg_traffic",
+    required_files = [
+        module_file
+        for _, module_file in STAGE4_MODULES
     ]
 
-    report = pd.DataFrame(report_rows, columns=columns)
+    if not PREVIEW_ONLY:
+        required_files.extend(
+            VALIDATION_MODULES.values()
+        )
 
-    if report.empty:
-        raise ValueError("Weekly report contains no rows.")
+    for module_file in required_files:
+        object_key = (
+            f"{prefix}/{module_file}"
+        )
 
-    return report.sort_values(
-        ["week_start", "brand"],
-        kind="stable",
-    ).reset_index(drop=True)
+        response = s3_client.head_object(
+            Bucket=bucket,
+            Key=object_key,
+        )
+
+        object_size = response.get(
+            "ContentLength",
+            0,
+        )
+
+        if object_size <= 0:
+            raise RuntimeError(
+                "Runtime code object is missing or empty: "
+                f"s3://{bucket}/{object_key}"
+            )
+
+        print(
+            "Validated runtime code: "
+            f"s3://{bucket}/{object_key} "
+            f"({object_size:,} bytes)"
+        )
+
+    if PREVIEW_ONLY:
+        print(
+            "Preview mode: validation scripts are not "
+            "required in S3 yet."
+        )
 
 
-# ---------------------------------------------------------------------
-# SAVE REPORT
-# ---------------------------------------------------------------------
+def validate_stage2_artifacts():
+    """Validate the JSON model, fitted recipe and converter."""
 
-def save_weekly_report(report: pd.DataFrame) -> Path:
-    REPORT_OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-    output_path = REPORT_OUTPUT_DIR / REPORT_FILE_NAME
+    artifact_sizes = {}
 
-    report.to_csv(output_path, index=False)
+    for s3_uri in STAGE2_REQUIRED_OBJECTS:
+        file_name = s3_uri.rsplit(
+            "/",
+            1,
+        )[-1]
 
-    if not output_path.is_file() or output_path.stat().st_size == 0:
-        raise RuntimeError("Weekly report was not written successfully.")
+        artifact_sizes[file_name] = (
+            validate_s3_object(
+                s3_uri,
+                f"Stage 2 artifact {file_name}",
+            )
+        )
 
-    logger.info("Weekly report saved: %s", output_path)
-    return output_path
+    minimum_sizes = {
+        (
+            "official_imputed_model_"
+            "Q4_2025_update_1.2.26_v2.json"
+        ): 100000,
+        "imputed_traffic_recipe_prep.rds": 100000,
+        "transaction_converter_12.09.25.rds": 1,
+    }
+
+    for file_name, minimum_size in minimum_sizes.items():
+        actual_size = artifact_sizes.get(
+            file_name,
+            0,
+        )
+
+        if actual_size < minimum_size:
+            raise RuntimeError(
+                "Stage 2 artifact is unexpectedly small: "
+                f"{file_name}. "
+                f"Expected at least {minimum_size:,} bytes, "
+                f"found {actual_size:,} bytes."
+            )
+
+    return artifact_sizes
 
 
-# ---------------------------------------------------------------------
-# MAIN
-# ---------------------------------------------------------------------
+print(f"PIPELINE MODE: {'PREVIEW' if PREVIEW_ONLY else 'ACTUAL VALIDATION'}")
 
-def main() -> None:
-    logger.info("=" * 65)
-    logger.info("STAGE 4 WEEKLY VALIDATION STARTED")
-    logger.info("=" * 65)
+# =============================================================================
+# VALIDATE REQUIRED S3 OBJECTS
+# =============================================================================
 
-    stage4 = load_stage4_output(STAGE4_OUTPUT_CSV)
-    calendar = load_fiscal_calendar(FISCAL_CALENDAR_CSV)
+validate_runtime_code()
 
-    report = build_weekly_report(stage4, calendar)
-    report_path = save_weekly_report(report)
+stage2_artifact_sizes = (
+    validate_stage2_artifacts()
+)
 
-    logger.info("-" * 65)
-    logger.info("WEEKLY REPORT SUMMARY")
-    logger.info("Report rows: %s", f"{len(report):,}")
-    logger.info("Brands: %s", report["brand"].nunique())
-    logger.info(
-        "Fiscal weeks: %s",
-        report[["fiscal_year", "fiscal_week"]].drop_duplicates().shape[0],
+validate_s3_object(
+    STAGE3_OUTPUT_S3_URI,
+    "Stage 3 final CSV",
+)
+
+
+# =============================================================================
+# EXECUTION OUTPUT ROOT
+# =============================================================================
+
+execution_root = Join(
+    on="/",
+    values=[
+        RUNS_S3_ROOT,
+        ExecutionVariables.PIPELINE_EXECUTION_ID,
+    ],
+)
+
+validation_reports_root = Join(
+    on="/",
+    values=[
+        execution_root,
+        "ValidationReports",
+    ],
+)
+
+
+# =============================================================================
+# PROCESSOR BUILDER
+# =============================================================================
+
+def create_processor(base_job_name):
+    """Create one SageMaker processor."""
+
+    return Processor(
+        role=ROLE_ARN,
+        image_uri=IMAGE_URI,
+        instance_count=1,
+        instance_type=PROCESSING_INSTANCE_TYPE,
+        volume_size_in_gb=PROCESSING_VOLUME_GB,
+        max_runtime_in_seconds=PROCESSING_TIMEOUT_SECONDS,
+        entrypoint=[
+            "bash",
+            "-lc",
+        ],
+        sagemaker_session=pipeline_session,
+        base_job_name=base_job_name[:50],
     )
-    logger.info("Actual rows: %s", f"{report['actual_rows'].sum():,}")
-    logger.info("Predicted rows: %s", f"{report['predicted_rows'].sum():,}")
-    logger.info(
-        "Complete-zero rows: %s",
-        f"{report['complete_zero_rows'].sum():,}",
+
+
+# =============================================================================
+# STAGE 4 COMMAND
+# =============================================================================
+
+def create_stage4_command(
+    module_file,
+    previous_step_exists,
+):
+    """Create the command for one Stage 4 R module."""
+
+    commands = [
+        "set -euo pipefail",
+        "mkdir -p /opt/ml/processing/output",
+    ]
+
+    if previous_step_exists:
+        commands.append(
+            "cp -a "
+            "/opt/ml/processing/input/previous-output/. "
+            "/opt/ml/processing/output/"
+        )
+
+    commands.extend(
+        [
+            (
+                "cd "
+                "/opt/ml/processing/input/"
+                "runtime-code/Code"
+            ),
+            f"Rscript {module_file}",
+        ]
     )
-    logger.info("Report: %s", report_path)
-    logger.info("STAGE 4 WEEKLY VALIDATION COMPLETED")
-    logger.info("=" * 65)
+
+    if module_file == "00_packages_and_configuration.R":
+        commands.append(
+            "touch "
+            "/opt/ml/processing/output/"
+            "module00_complete.txt"
+        )
+
+    command = ";".join(
+        commands
+    )
+
+    if len(command) > 256:
+        raise ValueError(
+            f"Command for {module_file} exceeds "
+            f"256 characters: {len(command)}"
+        )
+
+    return command
 
 
-if __name__ == "__main__":
-    try:
-        main()
-    except Exception:
-        logger.exception("STAGE 4 WEEKLY VALIDATION FAILED")
-        raise
+# =============================================================================
+# STAGE 4 STEP BUILDER
+# =============================================================================
+
+def create_stage4_step(
+    step_name,
+    module_file,
+    previous_step=None,
+):
+    """Create one sequential Stage 4 ProcessingStep."""
+
+    processor = create_processor(
+        step_name.lower()
+    )
+
+    inputs = [
+        ProcessingInput(
+            input_name="runtime-code",
+            source=CODE_S3_URI,
+            destination=(
+                "/opt/ml/processing/input/"
+                "runtime-code/Code"
+            ),
+            s3_data_type="S3Prefix",
+            s3_input_mode="File",
+        ),
+        ProcessingInput(
+            input_name="reference-data",
+            source=REFERENCE_DATA_S3_URI,
+            destination=(
+                "/opt/ml/processing/input/"
+                "reference_data"
+            ),
+            s3_data_type="S3Prefix",
+            s3_input_mode="File",
+        ),
+        ProcessingInput(
+            input_name="stage2-output",
+            source=STAGE2_OUTPUT_S3_URI,
+            destination=(
+                "/opt/ml/processing/input/"
+                "stage2_output"
+            ),
+            s3_data_type="S3Prefix",
+            s3_input_mode="File",
+        ),
+        ProcessingInput(
+            input_name="stage3-output",
+            source=STAGE3_OUTPUT_S3_URI,
+            destination=(
+                "/opt/ml/processing/input/"
+                "stage3_output"
+            ),
+            s3_data_type="S3Prefix",
+            s3_input_mode="File",
+        ),
+        ProcessingInput(
+            input_name="previous-production",
+            source=PREVIOUS_OUTPUT_S3_URI,
+            destination=(
+                "/opt/ml/processing/input/"
+                "previous_output"
+            ),
+            s3_data_type="S3Prefix",
+            s3_input_mode="File",
+        ),
+    ]
+
+    if previous_step is not None:
+        previous_output_uri = (
+            previous_step
+            .properties
+            .ProcessingOutputConfig
+            .Outputs["module-output"]
+            .S3Output
+            .S3Uri
+        )
+
+        inputs.append(
+            ProcessingInput(
+                input_name="previous-output",
+                source=previous_output_uri,
+                destination=(
+                    "/opt/ml/processing/input/"
+                    "previous-output"
+                ),
+                s3_data_type="S3Prefix",
+                s3_input_mode="File",
+            )
+        )
+
+    output_destination = Join(
+        on="/",
+        values=[
+            execution_root,
+            step_name,
+        ],
+    )
+
+    step_args = processor.run(
+        inputs=inputs,
+        outputs=[
+            ProcessingOutput(
+                output_name="module-output",
+                source=(
+                    "/opt/ml/processing/output"
+                ),
+                destination=output_destination,
+            )
+        ],
+        arguments=[
+            create_stage4_command(
+                module_file=module_file,
+                previous_step_exists=(
+                    previous_step is not None
+                ),
+            )
+        ],
+    )
+
+    return ProcessingStep(
+        name=step_name,
+        step_args=step_args,
+        cache_config=cache_config,
+    )
+
+
+# =============================================================================
+# CREATE STAGE 4 STEPS
+# =============================================================================
+
+stage4_steps = []
+
+previous_step = None
+
+for step_name, module_file in STAGE4_MODULES:
+    current_step = create_stage4_step(
+        step_name=step_name,
+        module_file=module_file,
+        previous_step=previous_step,
+    )
+
+    stage4_steps.append(
+        current_step
+    )
+
+    previous_step = current_step
+
+stage4_final_step = stage4_steps[-1]
+
+stage4_final_output_uri = (
+    stage4_final_step
+    .properties
+    .ProcessingOutputConfig
+    .Outputs["module-output"]
+    .S3Output
+    .S3Uri
+)
+
+
+# =============================================================================
+# VALIDATION COMMAND
+# =============================================================================
+
+def create_validation_command(script_file):
+    """
+    Create a placeholder command in preview mode.
+
+    Create the real script command when preview mode is disabled.
+    """
+
+    if PREVIEW_ONLY:
+        if script_file == VALIDATION_MODULES["checker"]:
+            return (
+                "printf "
+                "'{\"run_date\":\"PREVIEW\","
+                "\"weekly\":false,"
+                "\"monthly\":false,"
+                "\"yearly\":false}' "
+                "> /opt/ml/processing/output/"
+                "fiscal_flags.json"
+            )
+
+        safe_script_name = (
+            script_file
+            .replace("'", "")
+            .replace('"', "")
+        )
+
+        return (
+            "printf "
+            f"'Preview placeholder for {safe_script_name}\\n' "
+            "> /opt/ml/processing/output/"
+            "preview.txt"
+        )
+
+    if script_file.lower().endswith(".r"):
+        return f"Rscript {script_file}"
+
+    return f"python {script_file}"
+
+
+# =============================================================================
+# VALIDATION STEP BUILDER
+# =============================================================================
+
+def create_validation_step(
+    step_name,
+    script_file,
+    report_folder,
+    use_reference_data=False,
+    property_files=None,
+):
+    """Create a validation step reading the same Stage 4 output."""
+
+    processor = create_processor(
+        step_name.lower()
+    )
+
+    inputs = [
+        ProcessingInput(
+            input_name="runtime-code",
+            source=CODE_S3_URI,
+            destination=(
+                "/opt/ml/processing/input/"
+                "runtime-code/Code"
+            ),
+            s3_data_type="S3Prefix",
+            s3_input_mode="File",
+        ),
+        ProcessingInput(
+            input_name="stage4-final-output",
+            source=stage4_final_output_uri,
+            destination=(
+                "/opt/ml/processing/input/"
+                "stage4_final"
+            ),
+            s3_data_type="S3Prefix",
+            s3_input_mode="File",
+        ),
+    ]
+
+    if use_reference_data:
+        inputs.append(
+            ProcessingInput(
+                input_name="reference-data",
+                source=REFERENCE_DATA_S3_URI,
+                destination=(
+                    "/opt/ml/processing/input/"
+                    "reference_data"
+                ),
+                s3_data_type="S3Prefix",
+                s3_input_mode="File",
+            )
+        )
+
+    command = ";".join(
+        [
+            "set -euo pipefail",
+            (
+                "mkdir -p "
+                "/opt/ml/processing/output"
+            ),
+            (
+                "cd "
+                "/opt/ml/processing/input/"
+                "runtime-code/Code"
+            ),
+            create_validation_command(
+                script_file
+            ),
+        ]
+    )
+
+    if len(command) > 256:
+        raise ValueError(
+            f"Validation command for {script_file} "
+            f"exceeds 256 characters: {len(command)}"
+        )
+
+    output_destination = Join(
+        on="/",
+        values=[
+            validation_reports_root,
+            report_folder,
+        ],
+    )
+
+    step_args = processor.run(
+        inputs=inputs,
+        outputs=[
+            ProcessingOutput(
+                output_name="validation-output",
+                source=(
+                    "/opt/ml/processing/output"
+                ),
+                destination=output_destination,
+            )
+        ],
+        arguments=[
+            command
+        ],
+    )
+
+    return ProcessingStep(
+        name=step_name,
+        step_args=step_args,
+        property_files=(
+            property_files or []
+        ),
+        cache_config=cache_config,
+    )
+
+
+# =============================================================================
+# DAILY VALIDATION
+# ALWAYS RUNS
+# =============================================================================
+
+daily_validation_step = (
+    create_validation_step(
+        step_name="DailyTrafficValidation",
+        script_file=(
+            VALIDATION_MODULES["daily"]
+        ),
+        report_folder="Daily",
+    )
+)
+
+
+# =============================================================================
+# FISCAL PERIOD CHECKER
+# ALWAYS RUNS
+# =============================================================================
+
+fiscal_flags_property = PropertyFile(
+    name="FiscalReportingFlags",
+    output_name="validation-output",
+    path="fiscal_flags.json",
+)
+
+fiscal_checker_step = (
+    create_validation_step(
+        step_name="FiscalPeriodChecker",
+        script_file=(
+            VALIDATION_MODULES["checker"]
+        ),
+        report_folder="FiscalChecker",
+        use_reference_data=True,
+        property_files=[
+            fiscal_flags_property
+        ],
+    )
+)
+
+
+# =============================================================================
+# CONDITIONAL REPORT PROCESSING STEPS
+# =============================================================================
+
+weekly_validation_step = (
+    create_validation_step(
+        step_name="WeeklyTrafficValidation",
+        script_file=(
+            VALIDATION_MODULES["weekly"]
+        ),
+        report_folder="Weekly",
+        use_reference_data=True,
+    )
+)
+
+monthly_validation_step = (
+    create_validation_step(
+        step_name="MonthlyModelValidation",
+        script_file=(
+            VALIDATION_MODULES["monthly"]
+        ),
+        report_folder="Monthly",
+        use_reference_data=True,
+    )
+)
+
+yoy_validation_step = (
+    create_validation_step(
+        step_name="YearlyYoYValidation",
+        script_file=(
+            VALIDATION_MODULES["yearly"]
+        ),
+        report_folder="YoY",
+        use_reference_data=True,
+    )
+)
+
+
+# =============================================================================
+# INDEPENDENT FISCAL CONDITIONS
+# =============================================================================
+
+weekly_condition = ConditionStep(
+    name="RunWeeklyValidationIfDue",
+    conditions=[
+        ConditionEquals(
+            left=JsonGet(
+                step_name=fiscal_checker_step.name,
+                property_file=fiscal_flags_property,
+                json_path="weekly",
+            ),
+            right=True,
+        )
+    ],
+    if_steps=[
+        weekly_validation_step
+    ],
+    else_steps=[],
+)
+
+monthly_condition = ConditionStep(
+    name="RunMonthlyValidationIfDue",
+    conditions=[
+        ConditionEquals(
+            left=JsonGet(
+                step_name=fiscal_checker_step.name,
+                property_file=fiscal_flags_property,
+                json_path="monthly",
+            ),
+            right=True,
+        )
+    ],
+    if_steps=[
+        monthly_validation_step
+    ],
+    else_steps=[],
+)
+
+yearly_condition = ConditionStep(
+    name="RunYearlyValidationIfDue",
+    conditions=[
+        ConditionEquals(
+            left=JsonGet(
+                step_name=fiscal_checker_step.name,
+                property_file=fiscal_flags_property,
+                json_path="yearly",
+            ),
+            right=True,
+        )
+    ],
+    if_steps=[
+        yoy_validation_step
+    ],
+    else_steps=[],
+)
+
+# =============================================================================
+# EXPLICIT DEPENDENCIES
+# =============================================================================
+
+daily_validation_step.add_depends_on(
+    [
+        stage4_final_step
+    ]
+)
+
+fiscal_checker_step.add_depends_on(
+    [
+        stage4_final_step,
+        daily_validation_step,
+    ]
+)
+
+weekly_condition.add_depends_on(
+    [
+        fiscal_checker_step
+    ]
+)
+
+monthly_condition.add_depends_on(
+    [
+        fiscal_checker_step
+    ]
+)
+
+yearly_condition.add_depends_on(
+    [
+        fiscal_checker_step
+    ]
+)
+
+
+# =============================================================================
+# CREATE PIPELINE
+# =============================================================================
+
+pipeline_steps = (
+    stage4_steps
+    + [
+        daily_validation_step,
+        fiscal_checker_step,
+        weekly_condition,
+        monthly_condition,
+        yearly_condition,
+    ]
+)
+
+pipeline = Pipeline(
+    name=PIPELINE_NAME,
+    steps=pipeline_steps,
+    sagemaker_session=pipeline_session,
+)
+
+
+# =============================================================================
+# GENERATE PIPELINE DEFINITION
+# =============================================================================
+
+generated_definition = json.loads(
+    pipeline.definition()
+)
+
+with open(
+    "final_traffic_validation_pipeline_definition.json",
+    "w",
+    encoding="utf-8",
+) as definition_file:
+    json.dump(
+        generated_definition,
+        definition_file,
+        indent=2,
+    )
+
+
+# =============================================================================
+# DEFINITION VALIDATION
+# =============================================================================
+
+definition_text = json.dumps(
+    generated_definition
+)
+
+required_step_names = [
+    step_name
+    for step_name, _ in STAGE4_MODULES
+] + [
+    "DailyTrafficValidation",
+    "FiscalPeriodChecker",
+    "RunWeeklyValidationIfDue",
+    "RunMonthlyValidationIfDue",
+    "RunYearlyValidationIfDue",
+]
+
+for required_step_name in required_step_names:
+    if required_step_name not in definition_text:
+        raise RuntimeError(
+            "Generated pipeline definition is missing: "
+            f"{required_step_name}"
+        )
+
+required_paths = [
+    CODE_S3_URI,
+    REFERENCE_DATA_S3_URI,
+    STAGE2_OUTPUT_S3_URI,
+    STAGE3_OUTPUT_S3_URI,
+    PREVIOUS_OUTPUT_S3_URI,
+]
+
+for required_path in required_paths:
+    if required_path not in definition_text:
+        raise RuntimeError(
+            "Generated pipeline definition is missing path: "
+            f"{required_path}"
+        )
+
+invalid_patterns = [
+    "Missing_Days_Imputation/output//",
+    "Final_Traffic_Pipeline/s3-modular-runs//",
+    "Final_Traffic_Pipeline/s3-modular-validation-runs//",
+    "//daily-runs",
+    "stage2_shared_model",
+]
+
+for invalid_pattern in invalid_patterns:
+    if invalid_pattern in definition_text:
+        raise RuntimeError(
+            "Generated pipeline definition contains "
+            "an invalid or obsolete path: "
+            f"{invalid_pattern}"
+        )
+
+
+# =============================================================================
+# PREVIEW WARNING
+# =============================================================================
+
+if PREVIEW_ONLY:
+    print("========================================")
+    print("PREVIEW MODE")
+    print("========================================")
+    print(
+        "The SageMaker pipeline graph will be created or updated."
+    )
+    print(
+        "The five validation steps currently use placeholder commands."
+    )
+    print(
+        "Do not execute the pipeline until PREVIEW_ONLY is False."
+    )
+    print("========================================")
+
+
+# =============================================================================
+# CREATE OR UPDATE NEW PIPELINE
+# =============================================================================
+
+upsert_response = pipeline.upsert(
+    role_arn=ROLE_ARN
+)
+
+pipeline_arn = upsert_response.get(
+    "PipelineArn"
+)
+
+if not pipeline_arn:
+    raise RuntimeError(
+        "SageMaker pipeline upsert returned no ARN."
+    )
+
+
+# =============================================================================
+# VERIFY DEPLOYED PIPELINE
+# =============================================================================
+
+deployed_pipeline = (
+    sagemaker_client.describe_pipeline(
+        PipelineName=PIPELINE_NAME
+    )
+)
+
+if (
+    deployed_pipeline.get(
+        "PipelineStatus"
+    )
+    != "Active"
+):
+    raise RuntimeError(
+        "The deployed validation pipeline is not Active."
+    )
+
+deployed_definition = json.loads(
+    deployed_pipeline[
+        "PipelineDefinition"
+    ]
+)
+
+deployed_definition_text = json.dumps(
+    deployed_definition
+)
+
+for required_step_name in required_step_names:
+    if required_step_name not in deployed_definition_text:
+        raise RuntimeError(
+            "Deployed pipeline definition is missing: "
+            f"{required_step_name}"
+        )
+
+with open(
+    "deployed_final_traffic_validation_pipeline_definition.json",
+    "w",
+    encoding="utf-8",
+) as definition_file:
+    json.dump(
+        deployed_definition,
+        definition_file,
+        indent=2,
+    )
+
+
+# =============================================================================
+# SUMMARY
+# =============================================================================
+
+print("========================================")
+print("STAGE 4 + VALIDATION PIPELINE CREATED")
+print("========================================")
+
+print("Pipeline name:")
+print(PIPELINE_NAME)
+
+print("Pipeline ARN:")
+print(pipeline_arn)
+
+print("Pipeline status:")
+print(
+    deployed_pipeline[
+        "PipelineStatus"
+    ]
+)
+
+print("Preview only:")
+print(PREVIEW_ONLY)
+
+print("Runtime code:")
+print(CODE_S3_URI)
+
+print("Stage 4 output root:")
+print(RUNS_S3_ROOT)
+
+print("Validation report root:")
+print(validation_reports_root)
+
+print("Stage 2 artifact sizes:")
+
+for file_name, file_size in stage2_artifact_sizes.items():
+    print(
+        f"  {file_name}: "
+        f"{file_size:,} bytes"
+    )
+
+print("Top-level pipeline nodes:")
+
+for index, step in enumerate(
+    generated_definition.get(
+        "Steps",
+        [],
+    ),
+    start=1,
+):
+    print(
+        f"{index:02d}. "
+        f"{step['Name']}"
+    )
+
+if PREVIEW_ONLY:
+    print("========================================")
+    print("WARNING")
+    print("========================================")
+    print(
+        "Do not execute this pipeline yet."
+    )
+    print(
+        "Upload the validation scripts, change "
+        "PREVIEW_ONLY to False, and rerun this file."
+    )
