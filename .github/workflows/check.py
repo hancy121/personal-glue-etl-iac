@@ -1,381 +1,1210 @@
-name: Create and Run Final Traffic Validation Pipeline
-
-on:
-  workflow_dispatch:
-  push:
-    branches:
-      - "**"
-    paths:
-      - "pipeline.py"
-      - ".github/workflows/create_final_traffic_s3_modular_pipeline.yml"
-
-permissions:
-  id-token: write
-  contents: read
-
-concurrency:
-  group: final-traffic-validation-pipeline
-  cancel-in-progress: false
-
-env:
-  AWS_REGION: us-east-2
-  AWS_ACCOUNT_ID: "992382587872"
-  PIPELINE_NAME: final-traffic-validation-pipeline
-  PIPELINE_SCRIPT: pipeline.py
-  ECR_REPOSITORY: ea-fleet-analysis-final-traffic
-  IMAGE_URI: 992382587872.dkr.ecr.us-east-2.amazonaws.com/ea-fleet-analysis-final-traffic:latest
-  CODE_S3_BUCKET: analytics-ea-ds-dev
-  CODE_S3_PREFIX: ELASTICITY/Final_Traffic_Pipeline/Code
-  REFERENCE_DATA_S3_URI: s3://analytics-ea-ds-dev/ELASTICITY/Traffic_Model_Backfill/datasets/
-
-jobs:
-  create-update-and-run-pipeline:
-    runs-on: ubuntu-latest
-    environment: dev
-    timeout-minutes: 40
-
-    steps:
-      - name: Checkout Code
-        uses: actions/checkout@v4
-
-      - name: Set Up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
-
-      - name: Validate Pipeline Script
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          echo "Workflow: ${GITHUB_WORKFLOW}"
-          echo "Branch: ${GITHUB_REF_NAME}"
-          echo "Commit: ${GITHUB_SHA}"
-          echo "Target SageMaker pipeline: ${PIPELINE_NAME}"
-          echo "Pipeline definition file: ${PIPELINE_SCRIPT}"
-
-          if [[ ! -f "${PIPELINE_SCRIPT}" ]]; then
-            echo "ERROR: Pipeline definition file was not found: ${PIPELINE_SCRIPT}"
-            exit 1
-          fi
-
-          if [[ ! -s "${PIPELINE_SCRIPT}" ]]; then
-            echo "ERROR: Pipeline definition file is empty."
-            exit 1
-          fi
-
-          python -m py_compile "${PIPELINE_SCRIPT}"
-
-          python - <<'PY'
-          import ast
-          from pathlib import Path
-
-          path = Path("pipeline.py")
-          tree = ast.parse(path.read_text(encoding="utf-8"))
-
-          values = {}
-          for node in tree.body:
-              if isinstance(node, ast.Assign):
-                  for target in node.targets:
-                      if isinstance(target, ast.Name) and target.id in {
-                          "PIPELINE_NAME", "PREVIEW_ONLY"
-                      }:
-                          values[target.id] = ast.literal_eval(node.value)
-
-          expected = {
-              "PIPELINE_NAME": "final-traffic-validation-pipeline",
-              "PREVIEW_ONLY": False,
-          }
-
-          for key, expected_value in expected.items():
-              actual = values.get(key, object())
-              if actual != expected_value:
-                  raise SystemExit(
-                      f"ERROR: {key} must be {expected_value!r}; found {actual!r}"
-                  )
-
-          print("Pipeline name and PREVIEW_ONLY settings validated.")
-          PY
-
-      - name: Configure AWS Credentials
-        uses: aws-actions/configure-aws-credentials@v4
-        with:
-          role-to-assume: arn:aws:iam::992382587872:role/signet-gha-eadse-oidc-role
-          aws-region: ${{ env.AWS_REGION }}
-
-      - name: Validate AWS Identity
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          aws sts get-caller-identity --region "${AWS_REGION}"
-
-          actual_account="$(
-            aws sts get-caller-identity \
-              --region "${AWS_REGION}" \
-              --query "Account" \
-              --output text
-          )"
-
-          if [[ "${actual_account}" != "${AWS_ACCOUNT_ID}" ]]; then
-            echo "ERROR: Wrong AWS account."
-            echo "Expected: ${AWS_ACCOUNT_ID}"
-            echo "Found: ${actual_account}"
-            exit 1
-          fi
-
-      - name: Validate Runtime Scripts in S3
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          required_files=(
-            "00_packages_and_configuration.R"
-            "01_setup_and_data_import.R.R"
-            "02_feature_engineering_and_recipe.R.R"
-            "03_model_scoring_and_output.R.R"
-            "04_cds_incremental_export.R.R"
-            "daily_validation.py"
-            "fiscal_period_checker.py"
-            "weekly_validation.py"
-            "monthly_validation.R"
-            "yoy_validation.py"
-          )
-
-          for file_name in "${required_files[@]}"; do
-            object_key="${CODE_S3_PREFIX}/${file_name}"
-
-            object_size="$(
-              aws s3api head-object \
-                --bucket "${CODE_S3_BUCKET}" \
-                --key "${object_key}" \
-                --region "${AWS_REGION}" \
-                --query "ContentLength" \
-                --output text
-            )"
-
-            if [[ -z "${object_size}" ]] || \
-               [[ "${object_size}" == "None" ]] || \
-               [[ "${object_size}" -le 0 ]]; then
-              echo "ERROR: Missing or empty runtime script:"
-              echo "s3://${CODE_S3_BUCKET}/${object_key}"
-              exit 1
-            fi
-
-            echo "Validated ${file_name} (${object_size} bytes)"
-          done
-
-      - name: Validate Reference Calendar
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          aws s3api head-object \
-            --bucket analytics-ea-ds-dev \
-            --key ELASTICITY/Traffic_Model_Backfill/datasets/time_dimension_tbl.csv \
-            --region "${AWS_REGION}" >/dev/null
-
-          echo "Validated time_dimension_tbl.csv"
-
-      - name: Verify ECR Image
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          image_digest="$(
-            aws ecr describe-images \
-              --repository-name "${ECR_REPOSITORY}" \
-              --image-ids imageTag=latest \
-              --region "${AWS_REGION}" \
-              --query "imageDetails[0].imageDigest" \
-              --output text
-          )"
-
-          if [[ -z "${image_digest}" ]] || [[ "${image_digest}" == "None" ]]; then
-            echo "ERROR: Required ECR image was not found: ${IMAGE_URI}"
-            exit 1
-          fi
-
-          echo "Validated image: ${IMAGE_URI}"
-          echo "Image digest: ${image_digest}"
-
-      - name: Install Python Dependencies
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          python -m pip install --upgrade pip
-          python -m pip install "sagemaker<3" boto3
-
-          python - <<'PY'
-          import boto3
-          import sagemaker
-
-          print("boto3:", boto3.__version__)
-          print("sagemaker:", sagemaker.__version__)
-          PY
-
-      - name: Create or Update SageMaker Pipeline
-        shell: bash
-        env:
-          SAGEMAKER_SUPPRESS_V2_WARNING: "1"
-        run: |
-          set -euo pipefail
-
-          echo "Running pipeline definition: ${PIPELINE_SCRIPT}"
-          python "${PIPELINE_SCRIPT}"
-
-          pipeline_arn="$(
-            aws sagemaker describe-pipeline \
-              --pipeline-name "${PIPELINE_NAME}" \
-              --region "${AWS_REGION}" \
-              --query "PipelineArn" \
-              --output text
-          )"
-
-          expected_arn="arn:aws:sagemaker:${AWS_REGION}:${AWS_ACCOUNT_ID}:pipeline/${PIPELINE_NAME}"
-
-          if [[ "${pipeline_arn}" != "${expected_arn}" ]]; then
-            echo "ERROR: Unexpected SageMaker pipeline ARN."
-            echo "Expected: ${expected_arn}"
-            echo "Found: ${pipeline_arn}"
-            exit 1
-          fi
-
-          pipeline_status="$(
-            aws sagemaker describe-pipeline \
-              --pipeline-name "${PIPELINE_NAME}" \
-              --region "${AWS_REGION}" \
-              --query "PipelineStatus" \
-              --output text
-          )"
-
-          if [[ "${pipeline_status}" != "Active" ]]; then
-            echo "ERROR: Pipeline is not Active. Status: ${pipeline_status}"
-            exit 1
-          fi
-
-          echo "Pipeline upsert verified: ${pipeline_arn}"
-
-      - name: Verify Deployed Pipeline Definition
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          aws sagemaker describe-pipeline \
-            --pipeline-name "${PIPELINE_NAME}" \
-            --region "${AWS_REGION}" \
-            --query "PipelineDefinition" \
-            --output text > deployed_pipeline_definition.json
-
-          python - <<'PY'
-          import json
-          from pathlib import Path
-
-          definition = json.loads(
-              Path("deployed_pipeline_definition.json").read_text(encoding="utf-8")
-          )
-
-          steps = definition.get("Steps", [])
-          names = [step.get("Name", "") for step in steps]
-
-          required = [
-              "Stage4PackagesAndConfiguration",
-              "Stage4SetupAndDataImport",
-              "Stage4FeatureEngineeringAndRecipe",
-              "Stage4ModelScoringAndOutput",
-              "Stage4CdsIncrementalExport",
-              "DailyTrafficValidation",
-              "FiscalPeriodChecker",
-              "RunWeeklyValidationIfDue",
-              "RunMonthlyValidationIfDue",
-              "RunYearlyValidationIfDue",
-          ]
-
-          missing = [name for name in required if name not in names]
-          if missing:
-              raise SystemExit(
-                  "Deployed pipeline is missing required steps: "
-                  + ", ".join(missing)
-                  + f"\nActual steps: {names}"
-              )
-
-          print("Verified deployed pipeline steps:")
-          for name in names:
-              print(f"- {name}")
-          PY
-
-      - name: Start Validation Pipeline Execution
-        id: start_execution
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          execution_name="$(printf 'github-validation-%s-%s' \
-            "$(date -u +%Y%m%d-%H%M%S)" "${GITHUB_SHA:0:7}")"
-
-          execution_arn="$(
-            aws sagemaker start-pipeline-execution \
-              --pipeline-name "${PIPELINE_NAME}" \
-              --pipeline-execution-display-name "${execution_name}" \
-              --region "${AWS_REGION}" \
-              --query "PipelineExecutionArn" \
-              --output text
-          )"
-
-          expected_prefix="arn:aws:sagemaker:${AWS_REGION}:${AWS_ACCOUNT_ID}:pipeline/${PIPELINE_NAME}/execution/"
-
-          if [[ "${execution_arn}" != "${expected_prefix}"* ]]; then
-            echo "ERROR: Unexpected pipeline execution ARN: ${execution_arn}"
-            exit 1
-          fi
-
-          echo "execution_arn=${execution_arn}" >> "${GITHUB_OUTPUT}"
-          echo "Started pipeline execution: ${execution_arn}"
-
-      - name: Confirm Execution Registration
-        shell: bash
-        env:
-          PIPELINE_EXECUTION_ARN: ${{ steps.start_execution.outputs.execution_arn }}
-        run: |
-          set -euo pipefail
-
-          status="$(
-            aws sagemaker describe-pipeline-execution \
-              --pipeline-execution-arn "${PIPELINE_EXECUTION_ARN}" \
-              --region "${AWS_REGION}" \
-              --query "PipelineExecutionStatus" \
-              --output text
-          )"
-
-          if [[ -z "${status}" ]] || [[ "${status}" == "None" ]]; then
-            echo "ERROR: SageMaker did not return an execution status."
-            exit 1
-          fi
-
-          echo "Execution registered. Current status: ${status}"
-          echo "The pipeline may still be running; this step does not wait for completion."
-
-      - name: Upload Deployment Artifacts
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: final-traffic-validation-pipeline-definition
-          path: deployed_pipeline_definition.json
-          if-no-files-found: ignore
-          retention-days: 30
-
-      - name: Deployment Summary
-        if: always()
-        shell: bash
-        env:
-          PIPELINE_EXECUTION_ARN: ${{ steps.start_execution.outputs.execution_arn }}
-        run: |
-          echo "========================================"
-          echo "FINAL TRAFFIC VALIDATION PIPELINE"
-          echo "========================================"
-          echo "Pipeline: ${PIPELINE_NAME}"
-          echo "Script: ${PIPELINE_SCRIPT}"
-          echo "Execution ARN: ${PIPELINE_EXECUTION_ARN:-not-started}"
-          echo "Code S3: s3://${CODE_S3_BUCKET}/${CODE_S3_PREFIX}/"
-          echo "Reference data: ${REFERENCE_DATA_S3_URI}"
+import json
+import boto3
+
+from sagemaker.processing import (
+    ProcessingInput,
+    ProcessingOutput,
+    Processor,
+)
+from sagemaker.workflow.conditions import ConditionEquals
+from sagemaker.workflow.condition_step import ConditionStep
+from sagemaker.workflow.execution_variables import ExecutionVariables
+from sagemaker.workflow.functions import Join, JsonGet
+from sagemaker.workflow.pipeline import Pipeline
+from sagemaker.workflow.pipeline_context import PipelineSession
+from sagemaker.workflow.properties import PropertyFile
+from sagemaker.workflow.steps import CacheConfig, ProcessingStep
+
+
+# =============================================================================
+# CONFIGURATION
+# =============================================================================
+
+ROLE_ARN = (
+    "arn:aws:iam::992382587872:"
+    "role/signet-ea-pricing-models-sagemaker-role"
+)
+
+REGION = "us-east-2"
+
+IMAGE_URI = (
+    "992382587872.dkr.ecr.us-east-2.amazonaws.com/"
+    "ea-fleet-analysis-final-traffic:latest"
+)
+
+# This definition creates or updates the SageMaker pipeline with this name.
+PIPELINE_NAME = "final-traffic-validation-pipeline"
+
+DEFAULT_BUCKET = "analytics-ea-ds-dev"
+
+PROCESSING_INSTANCE_TYPE = "ml.m5.4xlarge"
+PROCESSING_VOLUME_GB = 150
+PROCESSING_TIMEOUT_SECONDS = 28800
+
+# True:
+# - Creates the SageMaker pipeline graph.
+# - Does not require the future validation scripts in S3.
+# - Validation steps use placeholder commands.
+# - Do not execute the pipeline in this mode.
+#
+# False:
+# - Requires the real validation scripts in S3.
+# - Validation steps execute the real scripts.
+PREVIEW_ONLY = False
+
+
+# =============================================================================
+# S3 LOCATIONS
+# =============================================================================
+
+CODE_S3_URI = (
+    "s3://analytics-ea-ds-dev/"
+    "ELASTICITY/Final_Traffic_Pipeline/Code/"
+)
+
+REFERENCE_DATA_S3_URI = (
+    "s3://analytics-ea-ds-dev/"
+    "ELASTICITY/Traffic_Model_Backfill/datasets/"
+)
+
+STAGE2_OUTPUT_S3_URI = (
+    "s3://analytics-ea-ds-dev/"
+    "ELASTICITY/Imputed_Traffic_Model/rds/"
+)
+
+STAGE3_OUTPUT_S3_URI = (
+    "s3://analytics-ea-ds-dev/"
+    "ELASTICITY/Missing_Days_Imputation/output/output/"
+    "traff_tbl_all_w_missing_merch_3.21_w_FY25.csv"
+)
+
+PREVIOUS_OUTPUT_S3_URI = (
+    "s3://analytics-ea-ds-dev/"
+    "ELASTICITY/Imputed_Traffic_Model/"
+    "datasets/10-21_Dropoff/"
+)
+
+# Separate root for the new pipeline.
+RUNS_S3_ROOT = (
+    "s3://analytics-ea-ds-dev/"
+    "ELASTICITY/Final_Traffic_Pipeline/"
+    "s3-modular-validation-runs"
+)
+
+
+# =============================================================================
+# REQUIRED STAGE 2 ARTIFACTS
+# =============================================================================
+
+STAGE2_REQUIRED_OBJECTS = [
+    (
+        STAGE2_OUTPUT_S3_URI
+        + "official_imputed_model_Q4_2025_update_1.2.26_v2.json"
+    ),
+    (
+        STAGE2_OUTPUT_S3_URI
+        + "imputed_traffic_recipe_prep.rds"
+    ),
+    (
+        STAGE2_OUTPUT_S3_URI
+        + "transaction_converter_12.09.25.rds"
+    ),
+]
+
+
+# =============================================================================
+# STAGE 4 MODULES
+# =============================================================================
+
+STAGE4_MODULES = [
+    (
+        "Stage4PackagesAndConfiguration",
+        "00_packages_and_configuration.R",
+    ),
+    (
+        "Stage4SetupAndDataImport",
+        "01_setup_and_data_import.R.R",
+    ),
+    (
+        "Stage4FeatureEngineeringAndRecipe",
+        "02_feature_engineering_and_recipe.R.R",
+    ),
+    (
+        "Stage4ModelScoringAndOutput",
+        "03_model_scoring_and_output.R.R",
+    ),
+    (
+        "Stage4CdsIncrementalExport",
+        "04_cds_incremental_export.R.R",
+    ),
+]
+
+
+# =============================================================================
+# FUTURE VALIDATION MODULES
+# =============================================================================
+
+VALIDATION_MODULES = {
+    "daily": "daily_validation.py",
+    "checker": "fiscal_period_checker.py",
+    "weekly": "weekly_validation.py",
+    "monthly": "monthly_validation.R",
+    "yearly": "yoy_validation.py",
+}
+
+
+# =============================================================================
+# AWS AND SAGEMAKER SESSION
+# =============================================================================
+
+boto_session = boto3.Session(
+    region_name=REGION
+)
+
+s3_client = boto_session.client(
+    "s3"
+)
+
+sagemaker_client = boto_session.client(
+    "sagemaker"
+)
+
+pipeline_session = PipelineSession(
+    boto_session=boto_session,
+    sagemaker_client=sagemaker_client,
+    default_bucket=DEFAULT_BUCKET,
+)
+
+cache_config = CacheConfig(
+    enable_caching=False
+)
+
+
+# =============================================================================
+# S3 HELPERS
+# =============================================================================
+
+def split_s3_uri(s3_uri):
+    """Split an S3 URI into bucket and key."""
+
+    if not s3_uri.startswith("s3://"):
+        raise ValueError(
+            f"Invalid S3 URI: {s3_uri}"
+        )
+
+    path = s3_uri[len("s3://"):]
+
+    parts = path.split(
+        "/",
+        1,
+    )
+
+    bucket = parts[0]
+
+    key = (
+        parts[1]
+        if len(parts) > 1
+        else ""
+    )
+
+    return bucket, key
+
+
+def validate_s3_object(
+    s3_uri,
+    description,
+):
+    """Confirm that a required S3 object exists and is nonempty."""
+
+    bucket, key = split_s3_uri(
+        s3_uri
+    )
+
+    key = key.rstrip("/")
+
+    if not key:
+        raise ValueError(
+            f"{description} has no S3 object key."
+        )
+
+    response = s3_client.head_object(
+        Bucket=bucket,
+        Key=key,
+    )
+
+    object_size = response.get(
+        "ContentLength",
+        0,
+    )
+
+    if object_size <= 0:
+        raise RuntimeError(
+            f"{description} is empty: {s3_uri}"
+        )
+
+    print(
+        f"Validated {description}: "
+        f"{s3_uri} "
+        f"({object_size:,} bytes)"
+    )
+
+    return object_size
+
+
+def validate_runtime_code():
+    """
+    Validate Stage 4 modules now.
+
+    Validate future report scripts only when PREVIEW_ONLY is False.
+    """
+
+    bucket, prefix = split_s3_uri(
+        CODE_S3_URI
+    )
+
+    prefix = prefix.rstrip("/")
+
+    required_files = [
+        module_file
+        for _, module_file in STAGE4_MODULES
+    ]
+
+    if not PREVIEW_ONLY:
+        required_files.extend(
+            VALIDATION_MODULES.values()
+        )
+
+    for module_file in required_files:
+        object_key = (
+            f"{prefix}/{module_file}"
+        )
+
+        response = s3_client.head_object(
+            Bucket=bucket,
+            Key=object_key,
+        )
+
+        object_size = response.get(
+            "ContentLength",
+            0,
+        )
+
+        if object_size <= 0:
+            raise RuntimeError(
+                "Runtime code object is missing or empty: "
+                f"s3://{bucket}/{object_key}"
+            )
+
+        print(
+            "Validated runtime code: "
+            f"s3://{bucket}/{object_key} "
+            f"({object_size:,} bytes)"
+        )
+
+    if PREVIEW_ONLY:
+        print(
+            "Preview mode: validation scripts are not "
+            "required in S3 yet."
+        )
+
+
+def validate_stage2_artifacts():
+    """Validate the JSON model, fitted recipe and converter."""
+
+    artifact_sizes = {}
+
+    for s3_uri in STAGE2_REQUIRED_OBJECTS:
+        file_name = s3_uri.rsplit(
+            "/",
+            1,
+        )[-1]
+
+        artifact_sizes[file_name] = (
+            validate_s3_object(
+                s3_uri,
+                f"Stage 2 artifact {file_name}",
+            )
+        )
+
+    minimum_sizes = {
+        (
+            "official_imputed_model_"
+            "Q4_2025_update_1.2.26_v2.json"
+        ): 100000,
+        "imputed_traffic_recipe_prep.rds": 100000,
+        "transaction_converter_12.09.25.rds": 1,
+    }
+
+    for file_name, minimum_size in minimum_sizes.items():
+        actual_size = artifact_sizes.get(
+            file_name,
+            0,
+        )
+
+        if actual_size < minimum_size:
+            raise RuntimeError(
+                "Stage 2 artifact is unexpectedly small: "
+                f"{file_name}. "
+                f"Expected at least {minimum_size:,} bytes, "
+                f"found {actual_size:,} bytes."
+            )
+
+    return artifact_sizes
+
+
+print(f"PIPELINE MODE: {'PREVIEW' if PREVIEW_ONLY else 'ACTUAL VALIDATION'}")
+
+# =============================================================================
+# VALIDATE REQUIRED S3 OBJECTS
+# =============================================================================
+
+validate_runtime_code()
+
+stage2_artifact_sizes = (
+    validate_stage2_artifacts()
+)
+
+validate_s3_object(
+    STAGE3_OUTPUT_S3_URI,
+    "Stage 3 final CSV",
+)
+
+
+# =============================================================================
+# EXECUTION OUTPUT ROOT
+# =============================================================================
+
+execution_root = Join(
+    on="/",
+    values=[
+        RUNS_S3_ROOT,
+        ExecutionVariables.PIPELINE_EXECUTION_ID,
+    ],
+)
+
+validation_reports_root = Join(
+    on="/",
+    values=[
+        execution_root,
+        "ValidationReports",
+    ],
+)
+
+
+# =============================================================================
+# PROCESSOR BUILDER
+# =============================================================================
+
+def create_processor(base_job_name):
+    """Create one SageMaker processor."""
+
+    return Processor(
+        role=ROLE_ARN,
+        image_uri=IMAGE_URI,
+        instance_count=1,
+        instance_type=PROCESSING_INSTANCE_TYPE,
+        volume_size_in_gb=PROCESSING_VOLUME_GB,
+        max_runtime_in_seconds=PROCESSING_TIMEOUT_SECONDS,
+        entrypoint=[
+            "bash",
+            "-lc",
+        ],
+        sagemaker_session=pipeline_session,
+        base_job_name=base_job_name[:50],
+    )
+
+
+# =============================================================================
+# STAGE 4 COMMAND
+# =============================================================================
+
+def create_stage4_command(
+    module_file,
+    previous_step_exists,
+):
+    """Create the command for one Stage 4 R module."""
+
+    commands = [
+        "set -euo pipefail",
+        "mkdir -p /opt/ml/processing/output",
+    ]
+
+    if previous_step_exists:
+        commands.append(
+            "cp -a "
+            "/opt/ml/processing/input/previous-output/. "
+            "/opt/ml/processing/output/"
+        )
+
+    commands.extend(
+        [
+            (
+                "cd "
+                "/opt/ml/processing/input/"
+                "runtime-code/Code"
+            ),
+            f"Rscript {module_file}",
+        ]
+    )
+
+    if module_file == "00_packages_and_configuration.R":
+        commands.append(
+            "touch "
+            "/opt/ml/processing/output/"
+            "module00_complete.txt"
+        )
+
+    command = ";".join(
+        commands
+    )
+
+    if len(command) > 256:
+        raise ValueError(
+            f"Command for {module_file} exceeds "
+            f"256 characters: {len(command)}"
+        )
+
+    return command
+
+
+# =============================================================================
+# STAGE 4 STEP BUILDER
+# =============================================================================
+
+def create_stage4_step(
+    step_name,
+    module_file,
+    previous_step=None,
+):
+    """Create one sequential Stage 4 ProcessingStep."""
+
+    processor = create_processor(
+        step_name.lower()
+    )
+
+    inputs = [
+        ProcessingInput(
+            input_name="runtime-code",
+            source=CODE_S3_URI,
+            destination=(
+                "/opt/ml/processing/input/"
+                "runtime-code/Code"
+            ),
+            s3_data_type="S3Prefix",
+            s3_input_mode="File",
+        ),
+        ProcessingInput(
+            input_name="reference-data",
+            source=REFERENCE_DATA_S3_URI,
+            destination=(
+                "/opt/ml/processing/input/"
+                "reference_data"
+            ),
+            s3_data_type="S3Prefix",
+            s3_input_mode="File",
+        ),
+        ProcessingInput(
+            input_name="stage2-output",
+            source=STAGE2_OUTPUT_S3_URI,
+            destination=(
+                "/opt/ml/processing/input/"
+                "stage2_output"
+            ),
+            s3_data_type="S3Prefix",
+            s3_input_mode="File",
+        ),
+        ProcessingInput(
+            input_name="stage3-output",
+            source=STAGE3_OUTPUT_S3_URI,
+            destination=(
+                "/opt/ml/processing/input/"
+                "stage3_output"
+            ),
+            s3_data_type="S3Prefix",
+            s3_input_mode="File",
+        ),
+        ProcessingInput(
+            input_name="previous-production",
+            source=PREVIOUS_OUTPUT_S3_URI,
+            destination=(
+                "/opt/ml/processing/input/"
+                "previous_output"
+            ),
+            s3_data_type="S3Prefix",
+            s3_input_mode="File",
+        ),
+    ]
+
+    if previous_step is not None:
+        previous_output_uri = (
+            previous_step
+            .properties
+            .ProcessingOutputConfig
+            .Outputs["module-output"]
+            .S3Output
+            .S3Uri
+        )
+
+        inputs.append(
+            ProcessingInput(
+                input_name="previous-output",
+                source=previous_output_uri,
+                destination=(
+                    "/opt/ml/processing/input/"
+                    "previous-output"
+                ),
+                s3_data_type="S3Prefix",
+                s3_input_mode="File",
+            )
+        )
+
+    output_destination = Join(
+        on="/",
+        values=[
+            execution_root,
+            step_name,
+        ],
+    )
+
+    step_args = processor.run(
+        inputs=inputs,
+        outputs=[
+            ProcessingOutput(
+                output_name="module-output",
+                source=(
+                    "/opt/ml/processing/output"
+                ),
+                destination=output_destination,
+            )
+        ],
+        arguments=[
+            create_stage4_command(
+                module_file=module_file,
+                previous_step_exists=(
+                    previous_step is not None
+                ),
+            )
+        ],
+    )
+
+    return ProcessingStep(
+        name=step_name,
+        step_args=step_args,
+        cache_config=cache_config,
+    )
+
+
+# =============================================================================
+# CREATE STAGE 4 STEPS
+# =============================================================================
+
+stage4_steps = []
+
+previous_step = None
+
+for step_name, module_file in STAGE4_MODULES:
+    current_step = create_stage4_step(
+        step_name=step_name,
+        module_file=module_file,
+        previous_step=previous_step,
+    )
+
+    stage4_steps.append(
+        current_step
+    )
+
+    previous_step = current_step
+
+stage4_final_step = stage4_steps[-1]
+
+stage4_final_output_uri = (
+    stage4_final_step
+    .properties
+    .ProcessingOutputConfig
+    .Outputs["module-output"]
+    .S3Output
+    .S3Uri
+)
+
+
+# =============================================================================
+# VALIDATION COMMAND
+# =============================================================================
+
+def create_validation_command(script_file):
+    """
+    Create a placeholder command in preview mode.
+
+    Create the real script command when preview mode is disabled.
+    """
+
+    if PREVIEW_ONLY:
+        if script_file == VALIDATION_MODULES["checker"]:
+            return (
+                "printf "
+                "'{\"run_date\":\"PREVIEW\","
+                "\"weekly\":false,"
+                "\"monthly\":false,"
+                "\"yearly\":false}' "
+                "> /opt/ml/processing/output/"
+                "fiscal_flags.json"
+            )
+
+        safe_script_name = (
+            script_file
+            .replace("'", "")
+            .replace('"', "")
+        )
+
+        return (
+            "printf "
+            f"'Preview placeholder for {safe_script_name}\\n' "
+            "> /opt/ml/processing/output/"
+            "preview.txt"
+        )
+
+    if script_file.lower().endswith(".r"):
+        return f"Rscript {script_file}"
+
+    return f"python {script_file}"
+
+
+# =============================================================================
+# VALIDATION STEP BUILDER
+# =============================================================================
+
+def create_validation_step(
+    step_name,
+    script_file,
+    report_folder,
+    use_reference_data=False,
+    property_files=None,
+):
+    """Create a validation step reading the same Stage 4 output."""
+
+    processor = create_processor(
+        step_name.lower()
+    )
+
+    inputs = [
+        ProcessingInput(
+            input_name="runtime-code",
+            source=CODE_S3_URI,
+            destination=(
+                "/opt/ml/processing/input/"
+                "runtime-code/Code"
+            ),
+            s3_data_type="S3Prefix",
+            s3_input_mode="File",
+        ),
+        ProcessingInput(
+            input_name="stage4-final-output",
+            source=stage4_final_output_uri,
+            destination=(
+                "/opt/ml/processing/input/"
+                "stage4_final"
+            ),
+            s3_data_type="S3Prefix",
+            s3_input_mode="File",
+        ),
+    ]
+
+    if use_reference_data:
+        inputs.append(
+            ProcessingInput(
+                input_name="reference-data",
+                source=REFERENCE_DATA_S3_URI,
+                destination=(
+                    "/opt/ml/processing/input/"
+                    "reference_data"
+                ),
+                s3_data_type="S3Prefix",
+                s3_input_mode="File",
+            )
+        )
+
+    command = ";".join(
+        [
+            "set -euo pipefail",
+            (
+                "mkdir -p "
+                "/opt/ml/processing/output"
+            ),
+            (
+                "cd "
+                "/opt/ml/processing/input/"
+                "runtime-code/Code"
+            ),
+            create_validation_command(
+                script_file
+            ),
+        ]
+    )
+
+    if len(command) > 256:
+        raise ValueError(
+            f"Validation command for {script_file} "
+            f"exceeds 256 characters: {len(command)}"
+        )
+
+    output_destination = Join(
+        on="/",
+        values=[
+            validation_reports_root,
+            report_folder,
+        ],
+    )
+
+    step_args = processor.run(
+        inputs=inputs,
+        outputs=[
+            ProcessingOutput(
+                output_name="validation-output",
+                source=(
+                    "/opt/ml/processing/output"
+                ),
+                destination=output_destination,
+            )
+        ],
+        arguments=[
+            command
+        ],
+    )
+
+    return ProcessingStep(
+        name=step_name,
+        step_args=step_args,
+        property_files=(
+            property_files or []
+        ),
+        cache_config=cache_config,
+    )
+
+
+# =============================================================================
+# DAILY VALIDATION
+# ALWAYS RUNS
+# =============================================================================
+
+daily_validation_step = (
+    create_validation_step(
+        step_name="DailyTrafficValidation",
+        script_file=(
+            VALIDATION_MODULES["daily"]
+        ),
+        report_folder="Daily",
+    )
+)
+
+
+# =============================================================================
+# FISCAL PERIOD CHECKER
+# ALWAYS RUNS
+# =============================================================================
+
+fiscal_flags_property = PropertyFile(
+    name="FiscalReportingFlags",
+    output_name="validation-output",
+    path="fiscal_flags.json",
+)
+
+fiscal_checker_step = (
+    create_validation_step(
+        step_name="FiscalPeriodChecker",
+        script_file=(
+            VALIDATION_MODULES["checker"]
+        ),
+        report_folder="FiscalChecker",
+        use_reference_data=True,
+        property_files=[
+            fiscal_flags_property
+        ],
+    )
+)
+
+
+# =============================================================================
+# CONDITIONAL REPORT PROCESSING STEPS
+# =============================================================================
+
+weekly_validation_step = (
+    create_validation_step(
+        step_name="WeeklyTrafficValidation",
+        script_file=(
+            VALIDATION_MODULES["weekly"]
+        ),
+        report_folder="Weekly",
+        use_reference_data=True,
+    )
+)
+
+monthly_validation_step = (
+    create_validation_step(
+        step_name="MonthlyModelValidation",
+        script_file=(
+            VALIDATION_MODULES["monthly"]
+        ),
+        report_folder="Monthly",
+        use_reference_data=True,
+    )
+)
+
+yoy_validation_step = (
+    create_validation_step(
+        step_name="YearlyYoYValidation",
+        script_file=(
+            VALIDATION_MODULES["yearly"]
+        ),
+        report_folder="YoY",
+        use_reference_data=True,
+    )
+)
+
+
+# =============================================================================
+# INDEPENDENT FISCAL CONDITIONS
+# =============================================================================
+
+weekly_condition = ConditionStep(
+    name="RunWeeklyValidationIfDue",
+    conditions=[
+        ConditionEquals(
+            left=JsonGet(
+                step_name=fiscal_checker_step.name,
+                property_file=fiscal_flags_property,
+                json_path="weekly",
+            ),
+            right=True,
+        )
+    ],
+    if_steps=[
+        weekly_validation_step
+    ],
+    else_steps=[],
+)
+
+monthly_condition = ConditionStep(
+    name="RunMonthlyValidationIfDue",
+    conditions=[
+        ConditionEquals(
+            left=JsonGet(
+                step_name=fiscal_checker_step.name,
+                property_file=fiscal_flags_property,
+                json_path="monthly",
+            ),
+            right=True,
+        )
+    ],
+    if_steps=[
+        monthly_validation_step
+    ],
+    else_steps=[],
+)
+
+yearly_condition = ConditionStep(
+    name="RunYearlyValidationIfDue",
+    conditions=[
+        ConditionEquals(
+            left=JsonGet(
+                step_name=fiscal_checker_step.name,
+                property_file=fiscal_flags_property,
+                json_path="yearly",
+            ),
+            right=True,
+        )
+    ],
+    if_steps=[
+        yoy_validation_step
+    ],
+    else_steps=[],
+)
+
+# =============================================================================
+# EXPLICIT DEPENDENCIES
+# =============================================================================
+
+daily_validation_step.add_depends_on(
+    [
+        stage4_final_step
+    ]
+)
+
+fiscal_checker_step.add_depends_on(
+    [
+        stage4_final_step,
+        daily_validation_step,
+    ]
+)
+
+weekly_condition.add_depends_on(
+    [
+        fiscal_checker_step
+    ]
+)
+
+monthly_condition.add_depends_on(
+    [
+        fiscal_checker_step
+    ]
+)
+
+yearly_condition.add_depends_on(
+    [
+        fiscal_checker_step
+    ]
+)
+
+
+# =============================================================================
+# CREATE PIPELINE
+# =============================================================================
+
+pipeline_steps = (
+    stage4_steps
+    + [
+        daily_validation_step,
+        fiscal_checker_step,
+        weekly_condition,
+        monthly_condition,
+        yearly_condition,
+    ]
+)
+
+pipeline = Pipeline(
+    name=PIPELINE_NAME,
+    steps=pipeline_steps,
+    sagemaker_session=pipeline_session,
+)
+
+
+# =============================================================================
+# GENERATE PIPELINE DEFINITION
+# =============================================================================
+
+generated_definition = json.loads(
+    pipeline.definition()
+)
+
+with open(
+    "final_traffic_validation_pipeline_definition.json",
+    "w",
+    encoding="utf-8",
+) as definition_file:
+    json.dump(
+        generated_definition,
+        definition_file,
+        indent=2,
+    )
+
+
+# =============================================================================
+# DEFINITION VALIDATION
+# =============================================================================
+
+definition_text = json.dumps(
+    generated_definition
+)
+
+required_step_names = [
+    step_name
+    for step_name, _ in STAGE4_MODULES
+] + [
+    "DailyTrafficValidation",
+    "FiscalPeriodChecker",
+    "RunWeeklyValidationIfDue",
+    "RunMonthlyValidationIfDue",
+    "RunYearlyValidationIfDue",
+]
+
+for required_step_name in required_step_names:
+    if required_step_name not in definition_text:
+        raise RuntimeError(
+            "Generated pipeline definition is missing: "
+            f"{required_step_name}"
+        )
+
+required_paths = [
+    CODE_S3_URI,
+    REFERENCE_DATA_S3_URI,
+    STAGE2_OUTPUT_S3_URI,
+    STAGE3_OUTPUT_S3_URI,
+    PREVIOUS_OUTPUT_S3_URI,
+]
+
+for required_path in required_paths:
+    if required_path not in definition_text:
+        raise RuntimeError(
+            "Generated pipeline definition is missing path: "
+            f"{required_path}"
+        )
+
+invalid_patterns = [
+    "Missing_Days_Imputation/output//",
+    "Final_Traffic_Pipeline/s3-modular-runs//",
+    "Final_Traffic_Pipeline/s3-modular-validation-runs//",
+    "//daily-runs",
+    "stage2_shared_model",
+]
+
+for invalid_pattern in invalid_patterns:
+    if invalid_pattern in definition_text:
+        raise RuntimeError(
+            "Generated pipeline definition contains "
+            "an invalid or obsolete path: "
+            f"{invalid_pattern}"
+        )
+
+
+# =============================================================================
+# PREVIEW WARNING
+# =============================================================================
+
+if PREVIEW_ONLY:
+    print("========================================")
+    print("PREVIEW MODE")
+    print("========================================")
+    print(
+        "The SageMaker pipeline graph will be created or updated."
+    )
+    print(
+        "The five validation steps currently use placeholder commands."
+    )
+    print(
+        "Do not execute the pipeline until PREVIEW_ONLY is False."
+    )
+    print("========================================")
+
+
+# =============================================================================
+# CREATE OR UPDATE NEW PIPELINE
+# =============================================================================
+
+upsert_response = pipeline.upsert(
+    role_arn=ROLE_ARN
+)
+
+pipeline_arn = upsert_response.get(
+    "PipelineArn"
+)
+
+if not pipeline_arn:
+    raise RuntimeError(
+        "SageMaker pipeline upsert returned no ARN."
+    )
+
+
+# =============================================================================
+# VERIFY DEPLOYED PIPELINE
+# =============================================================================
+
+deployed_pipeline = (
+    sagemaker_client.describe_pipeline(
+        PipelineName=PIPELINE_NAME
+    )
+)
+
+if (
+    deployed_pipeline.get(
+        "PipelineStatus"
+    )
+    != "Active"
+):
+    raise RuntimeError(
+        "The deployed validation pipeline is not Active."
+    )
+
+deployed_definition = json.loads(
+    deployed_pipeline[
+        "PipelineDefinition"
+    ]
+)
+
+deployed_definition_text = json.dumps(
+    deployed_definition
+)
+
+for required_step_name in required_step_names:
+    if required_step_name not in deployed_definition_text:
+        raise RuntimeError(
+            "Deployed pipeline definition is missing: "
+            f"{required_step_name}"
+        )
+
+with open(
+    "deployed_final_traffic_validation_pipeline_definition.json",
+    "w",
+    encoding="utf-8",
+) as definition_file:
+    json.dump(
+        deployed_definition,
+        definition_file,
+        indent=2,
+    )
+
+
+# =============================================================================
+# SUMMARY
+# =============================================================================
+
+print("========================================")
+print("STAGE 4 + VALIDATION PIPELINE CREATED")
+print("========================================")
+
+print("Pipeline name:")
+print(PIPELINE_NAME)
+
+print("Pipeline ARN:")
+print(pipeline_arn)
+
+print("Pipeline status:")
+print(
+    deployed_pipeline[
+        "PipelineStatus"
+    ]
+)
+
+print("Preview only:")
+print(PREVIEW_ONLY)
+
+print("Runtime code:")
+print(CODE_S3_URI)
+
+print("Stage 4 output root:")
+print(RUNS_S3_ROOT)
+
+print("Validation report root:")
+print(validation_reports_root)
+
+print("Stage 2 artifact sizes:")
+
+for file_name, file_size in stage2_artifact_sizes.items():
+    print(
+        f"  {file_name}: "
+        f"{file_size:,} bytes"
+    )
+
+print("Top-level pipeline nodes:")
+
+for index, step in enumerate(
+    generated_definition.get(
+        "Steps",
+        [],
+    ),
+    start=1,
+):
+    print(
+        f"{index:02d}. "
+        f"{step['Name']}"
+    )
+
+if PREVIEW_ONLY:
+    print("========================================")
+    print("WARNING")
+    print("========================================")
+    print(
+        "Do not execute this pipeline yet."
+    )
+    print(
+        "Upload the validation scripts, change "
+        "PREVIEW_ONLY to False, and rerun this file."
+    )
