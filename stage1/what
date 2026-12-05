@@ -1,0 +1,267 @@
+# **Stage1 — complete handover context**
+
+First, the immediate situation: **Stage1 has not reached pipeline execution yet. The GitHub Actions workflow is failing while building the Docker image.** The screenshot shows a missing ImageMagick++ development library, followed by a process killed with exit code 137.
+
+The DoParallel question is separate. The Stage1 Module 00 file you supplied loads `future` and `doFuture`; it does not explicitly load `DoParallel`. We should not remove those production dependencies without checking their actual use.
+
+Below is the Stage1 architecture, code flow, S3 locations, and current failure based on the Stage1 pipeline and Docker files you shared.
+
+## **1. What Stage1 is designed to do**
+
+Stage1 is the **yearly missing-days model refresh pipeline**. It contains 10 sequential R processing modules, orchestrated by the Python SageMaker pipeline.
+
+| Step | Module                           | Responsibility                                        |
+| ---- | -------------------------------- | ----------------------------------------------------- |
+| 00   | Packages and Configuration       | Load R packages, configure paths and helper functions |
+| 01   | Data Import and Preprocessing    | Import and prepare source datasets                    |
+| 02   | Available Traffic Locations      | Identify valid traffic locations                      |
+| 03   | Transaction Converter            | Prepare transaction conversion data                   |
+| 04   | Complete Store-Day Calendar      | Build the complete store-day calendar                 |
+| 05   | Feature Engineering              | Generate model features                               |
+| 06   | Training and Validation Datasets | Prepare training and validation datasets              |
+| 07   | Model Tuning                     | Train/tune the missing-days model                     |
+| 08   | Model Prediction                 | Generate predictions                                  |
+| 09   | Model Validation                 | Validate the model and produce validation outputs     |
+
+This is the module order defined in your supplied pipeline Python file.&#x20;
+
+stage1.txt
+
+
+
+## **2. S3 locations**
+
+These are the exact S3 locations in the supplied Stage1 pipeline.
+
+**AWS account and region**
+
+`992382587872`
+
+`us-east-2`
+
+**A. R code location**
+
+Every ProcessingStep downloads its R code from this prefix.
+
+`s3://analytics-ea-ds-dev/ELASTICITY/Traffic_Model_Backfill/Code/`
+
+Contains the R modules, including:
+
+- `00_packages_and_configuration.R`
+- `01_data_import_and_preprocessing.R`
+- `02_available_traffic_locations_preprocessing.R`
+- Modules 03–09
+
+**B. Source dataset location**
+
+Every ProcessingStep receives this dataset prefix.
+
+`s3://analytics-ea-ds-dev/ELASTICITY/Traffic_Model_Backfill/datasets/`
+
+The R modules access the downloaded files locally at:
+
+`/opt/ml/processing/input/data`
+
+**C. Pipeline execution output root**
+
+`s3://analytics-ea-ds-dev/ELASTICITY/Traffic_Model_Backfill/yearly-runs/`
+
+Each execution creates its own output location:
+
+`s3://analytics-ea-ds-dev/ELASTICITY/Traffic_Model_Backfill/yearly-runs/<pipeline-execution-id>/`
+
+**D. Individual module output**
+
+Each module writes to its own step-specific folder beneath the execution root.
+
+For example, the structure is:
+
+```
+yearly-runs/
+└── <pipeline-execution-id>/
+    ├── module00packages-configuration/
+    ├── module01data-import-preprocessing/
+    ├── module02traffic-locations-preprocessing/
+    ├── module03transaction-converter-preprocessing/
+    ├── ...
+    ├── module08model-prediction/
+    └── module09model-validation/
+```
+
+Folder names above illustrate the pipeline's naming logic; verify the actual generated S3 keys from a successful ProcessingStep execution.
+
+**Important:** Every module receives the previous module's cumulative output. The Python pipeline copies the previous output into `/opt/ml/processing/output` before running the next module. SageMaker then uploads that output to the module's S3 destination.&#x20;
+
+stage1.txt
+
+
+
+## **3. How the GitHub Actions and Docker process works**
+
+**GitHub repository**
+
+Branch: `traffic-model`
+
+Folder: `traffic-model/`
+
+**Docker image build**
+
+`traffic-model/docker/Dockerfile`
+
+Base image: `rocker/tidyverse:4.4.1`
+
+**Install R dependencies**
+
+`Rscript docker/install_packages.R`
+
+Reads package declarations from:
+
+`Code/00_packages_and_configuration.R`
+
+**Amazon ECR**
+
+`992382587872.dkr.ecr.us-east-2.amazonaws.com/signet-ea-pricing-models-sagemaker-pipeline:latest`
+
+**SageMaker Pipeline**
+
+`traffic-model-yearly-run-1`
+
+The GitHub workflow triggers on pushes to `traffic-model`. It builds the Docker image, tags it, and pushes it to ECR. The Python pipeline then uses that ECR image for its processing steps.&#x20;
+
+output.txt
+
+stage1.txt
+
+
+
+## **4. Current Docker failure**
+
+Build failed
+
+The screenshot shows:
+
+```
+Configuration failed to find the Magick++ library.
+
+fatal error:
+Magick++.h: No such file or directory
+
+compilation terminated.
+
+Error: Process completed with exit code 137.
+```
+
+The Dockerfile currently installs many Linux dependencies, but it does not install `libmagick++-dev`.&#x20;
+
+output.txt
+
+
+
+The simplest first correction is to add this package to the existing `apt-get install` list:
+
+```
+libmagick++-dev \
+```
+
+Do not change the base image or rewrite the entire dependency installer yet.
+
+There is also an exit code 137, which commonly indicates the build process was killed because of memory pressure. We need to see whether that remains after fixing the missing library.
+
+## **5. DoParallel — what we established**
+
+Your supplied Stage1 production Module 00 explicitly loads:
+
+```
+library(future)
+library(doFuture)
+```
+
+It does not explicitly load:
+
+```
+library(DoParallel)
+```
+
+So:
+
+- DoParallel is not explicitly declared in that Module 00.
+- `future` and `doFuture` are declared.
+- We have not established whether any other Stage1 module uses DoParallel.
+- Do not add DoParallel to the Docker dependencies without a demonstrated need.
+
+00_packages_and_configuration(3).R
+
+## **6. What has and has not been completed**
+
+| Component                           | Current status                                  |
+| ----------------------------------- | ----------------------------------------------- |
+| Stage1 Python pipeline definition   | Supplied and reviewed                           |
+| 10-module sequence                  | Defined                                         |
+| S3 code input                       | Defined                                         |
+| S3 dataset input                    | Defined                                         |
+| Execution-specific S3 output        | Defined                                         |
+| Dockerfile                          | Exists; missing Magick++ development dependency |
+| R package installer                 | Exists; discovers `library()` declarations      |
+| GitHub Actions workflow             | Exists                                          |
+| ECR image build                     | Failing                                         |
+| ECR image push                      | Not reached successfully                        |
+| SageMaker Stage1 execution          | Not yet verified                                |
+| Production parity of all 10 modules | Not yet verified                                |
+
+## **7. What we should do next — in this order**
+
+1. Fix the Dockerfile's missing Magick++ system dependency.
+2. Rebuild the image.
+3. If it still fails with exit code 137, address build memory usage.
+4. Push the successful image to ECR.
+5. Verify that the SageMaker pipeline uses the new image.
+6. Then test Module 00 and Module 01 before moving to Module 02.
+
+**One architectural point:** GitHub owns the pipeline definition and step orchestration. R modules perform their individual processing tasks. S3 stores the code, datasets, intermediate artifacts and final outputs. Keep those responsibilities separate.
+
+## **8. S3 paths to keep in your notes**
+
+Copy-ready reference
+
+```
+AWS Account:
+992382587872
+
+Region:
+us-east-2
+
+S3 Bucket:
+analytics-ea-ds-dev
+
+Stage1 Root:
+s3://analytics-ea-ds-dev/ELASTICITY/Traffic_Model_Backfill/
+
+Code:
+s3://analytics-ea-ds-dev/ELASTICITY/Traffic_Model_Backfill/Code/
+
+Datasets:
+s3://analytics-ea-ds-dev/ELASTICITY/Traffic_Model_Backfill/datasets/
+
+Yearly Runs:
+s3://analytics-ea-ds-dev/ELASTICITY/Traffic_Model_Backfill/yearly-runs/
+
+ECR:
+992382587872.dkr.ecr.us-east-2.amazonaws.com/signet-ea-pricing-models-sagemaker-pipeline:latest
+
+SageMaker Pipeline:
+traffic-model-yearly-run-1
+
+GitHub Branch:
+traffic-model
+
+Dockerfile:
+traffic-model/docker/Dockerfile
+
+R Package Installer:
+traffic-model/docker/install_packages.R
+
+Pipeline Python:
+traffic-model/pipeline/traffic_model_multi_node.py
+```
+
+These paths are from the supplied pipeline and Docker configuration. The exact model artifact keys produced by Module 07 and the final validation artifact keys have not been verified from a successful Stage1 execution.
