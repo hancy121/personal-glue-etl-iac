@@ -1,7 +1,7 @@
 # =============================================================================
 # STAGE 3: DAILY MISSING-DAYS IMPUTATION
 # MODULE 00: PACKAGES AND CONFIGURATION
-# AWS SAGEMAKER
+# AWS S3 / SAGEMAKER PROCESSING ENVIRONMENT
 #
 # MODEL CONTRACT
 # Stage 3 loads the complete Stage 1 parsnip model_fit RDS.
@@ -13,87 +13,6 @@
 message("========================================")
 message("STAGE 3 CONFIGURATION STARTED")
 message("========================================")
-
-
-# =============================================================================
-# PIPELINE NODE INFORMATION
-# =============================================================================
-
-pipeline_module_name <- toupper(
-  trimws(
-    Sys.getenv(
-      "PIPELINE_MODULE_NAME",
-      unset = "MODULE_00"
-    )
-  )
-)
-
-pipeline_execution_id <- trimws(
-  Sys.getenv(
-    "PIPELINE_EXECUTION_ID",
-    unset = "LOCAL_OR_UNSPECIFIED"
-  )
-)
-
-# Capture the actual execution date independently from the input data date.
-pipeline_run_timestamp <- Sys.time()
-pipeline_run_date <- as.Date(pipeline_run_timestamp)
-
-# SageMaker pipeline parameter: BusinessDate (String).
-# The ProcessingStep should pass it into the container as an environment
-# variable. Keep fallback names for compatibility with existing deployments.
-stage3_business_date <- trimws(
-  Sys.getenv(
-    "BusinessDate",
-    unset = Sys.getenv(
-      "BUSINESS_DATE",
-      unset = Sys.getenv(
-        "STAGE3_BUSINESS_DATE",
-        unset = "AUTO"
-      )
-    )
-  )
-)
-
-if (!nzchar(stage3_business_date)) {
-  stage3_business_date <- "AUTO"
-}
-
-stage3_business_date_is_auto <- (
-  toupper(stage3_business_date) == "AUTO"
-)
-
-# Validate an explicitly supplied date. AUTO is resolved against the
-# imported input data in a later module; it is NOT replaced with Sys.Date().
-if (!stage3_business_date_is_auto) {
-
-  parsed_business_date <- suppressWarnings(
-    as.Date(
-      stage3_business_date,
-      format = "%Y-%m-%d"
-    )
-  )
-
-  if (
-    is.na(parsed_business_date) ||
-    format(parsed_business_date, "%Y-%m-%d") != stage3_business_date
-  ) {
-    stop(
-      paste0(
-        "BusinessDate must be AUTO or YYYY-MM-DD. Received: ",
-        stage3_business_date
-      ),
-      call. = FALSE
-    )
-  }
-}
-
-message("Pipeline module: ", pipeline_module_name)
-message("Pipeline execution ID: ", pipeline_execution_id)
-message("Pipeline run timestamp: ", pipeline_run_timestamp)
-message("Pipeline run date: ", pipeline_run_date)
-message("BusinessDate parameter: ", stage3_business_date)
-message("BusinessDate is AUTO: ", stage3_business_date_is_auto)
 
 
 # =============================================================================
@@ -438,31 +357,6 @@ write_json_safely <- function(
 
 
 # =============================================================================
-# FORCE REPORT PARAMETERS
-# =============================================================================
-
-force_weekly_validation <- read_boolean_environment(
-  "FORCE_WEEKLY_VALIDATION",
-  FALSE
-)
-
-force_monthly_validation <- read_boolean_environment(
-  "FORCE_MONTHLY_VALIDATION",
-  FALSE
-)
-
-message(
-  "Force weekly validation: ",
-  force_weekly_validation
-)
-
-message(
-  "Force monthly validation: ",
-  force_monthly_validation
-)
-
-
-# =============================================================================
 # SAGEMAKER ROOT PATHS
 # =============================================================================
 
@@ -496,11 +390,6 @@ stage3_final_input_dir <- Sys.getenv(
   unset = "/opt/ml/processing/input/stage3-final"
 )
 
-validation_input_dir <- Sys.getenv(
-  "VALIDATION_INPUT_DIR",
-  unset = "/opt/ml/processing/input/validation"
-)
-
 output_dir <- Sys.getenv(
   "OUTPUT_DIR",
   unset = "/opt/ml/processing/output"
@@ -518,7 +407,6 @@ configured_root_paths <- list(
   prior_rds_dir = prior_rds_dir,
   configuration_input_dir = configuration_input_dir,
   stage3_final_input_dir = stage3_final_input_dir,
-  validation_input_dir = validation_input_dir,
   output_dir = output_dir
 )
 
@@ -795,62 +683,6 @@ rds_dir <- Sys.getenv(
   )
 )
 
-validation_dir <- Sys.getenv(
-  "VALIDATION_DIR",
-  unset = file.path(
-    output_dir,
-    "validation"
-  )
-)
-
-final_output_dir <- Sys.getenv(
-  "FINAL_OUTPUT_DIR",
-  unset = file.path(
-    output_dir,
-    "final"
-  )
-)
-
-reports_dir <- Sys.getenv(
-  "REPORTS_DIR",
-  unset = file.path(
-    output_dir,
-    "reports"
-  )
-)
-
-daily_report_dir <- Sys.getenv(
-  "DAILY_REPORT_DIR",
-  unset = file.path(
-    reports_dir,
-    "daily"
-  )
-)
-
-weekly_report_dir <- Sys.getenv(
-  "WEEKLY_REPORT_DIR",
-  unset = file.path(
-    reports_dir,
-    "weekly"
-  )
-)
-
-monthly_report_dir <- Sys.getenv(
-  "MONTHLY_REPORT_DIR",
-  unset = file.path(
-    reports_dir,
-    "monthly"
-  )
-)
-
-module_00_output_dir <- Sys.getenv(
-  "MODULE_00_OUTPUT_DIR",
-  unset = file.path(
-    output_dir,
-    "packages-and-configuration"
-  )
-)
-
 
 # =============================================================================
 # STAGE 3 FINAL OUTPUT PATHS
@@ -935,104 +767,6 @@ model_prediction_rds <- Sys.getenv(
 
 
 # =============================================================================
-# VALIDATION OUTPUT PATHS
-# =============================================================================
-
-daily_validation_result_file <- Sys.getenv(
-  "DAILY_VALIDATION_RESULT_FILE",
-  unset = file.path(
-    validation_dir,
-    "daily_validation_result.rds"
-  )
-)
-
-daily_validation_status_file <- Sys.getenv(
-  "DAILY_VALIDATION_STATUS_FILE",
-  unset = file.path(
-    validation_dir,
-    "daily_validation_status.json"
-  )
-)
-
-reporting_readiness_file <- Sys.getenv(
-  "REPORTING_READINESS_FILE",
-  unset = file.path(
-    validation_dir,
-    "reporting_readiness.json"
-  )
-)
-
-reporting_readiness_rds_file <- Sys.getenv(
-  "REPORTING_READINESS_RDS_FILE",
-  unset = file.path(
-    validation_dir,
-    "reporting_readiness.rds"
-  )
-)
-
-weekly_validation_result_file <- Sys.getenv(
-  "WEEKLY_VALIDATION_RESULT_FILE",
-  unset = file.path(
-    validation_dir,
-    "weekly_validation_result.rds"
-  )
-)
-
-weekly_validation_status_file <- Sys.getenv(
-  "WEEKLY_VALIDATION_STATUS_FILE",
-  unset = file.path(
-    validation_dir,
-    "weekly_validation_status.json"
-  )
-)
-
-monthly_validation_result_file <- Sys.getenv(
-  "MONTHLY_VALIDATION_RESULT_FILE",
-  unset = file.path(
-    validation_dir,
-    "monthly_validation_result.rds"
-  )
-)
-
-monthly_validation_status_file <- Sys.getenv(
-  "MONTHLY_VALIDATION_STATUS_FILE",
-  unset = file.path(
-    validation_dir,
-    "monthly_validation_status.json"
-  )
-)
-
-
-# =============================================================================
-# REPORT OUTPUT PATHS
-# =============================================================================
-
-daily_report_latest_file <- Sys.getenv(
-  "DAILY_REPORT_LATEST_FILE",
-  unset = file.path(
-    daily_report_dir,
-    "stage3_daily_validation_latest.xlsx"
-  )
-)
-
-weekly_report_latest_file <- Sys.getenv(
-  "WEEKLY_REPORT_LATEST_FILE",
-  unset = file.path(
-    weekly_report_dir,
-    "stage3_weekly_latest.xlsx"
-  )
-)
-
-monthly_report_latest_file <- Sys.getenv(
-  "MONTHLY_REPORT_LATEST_FILE",
-  unset = file.path(
-    monthly_report_dir,
-    "stage3_monthly_latest.xlsx"
-  )
-)
-
-
-# =============================================================================
 # CREATE OUTPUT DIRECTORIES
 # =============================================================================
 
@@ -1040,13 +774,7 @@ required_output_directories <- unique(
   c(
     output_dir,
     rds_dir,
-    validation_dir,
-    final_output_dir,
-    reports_dir,
-    daily_report_dir,
-    weekly_report_dir,
-    monthly_report_dir,
-    module_00_output_dir
+    final_output_dir
   )
 )
 
@@ -1081,360 +809,22 @@ message("Stage 3 output directories check complete")
 
 
 # =============================================================================
-# MODULE 00 CONFIGURATION OUTPUTS
-# =============================================================================
-
-module_00_configuration_rds <- file.path(
-  module_00_output_dir,
-  "stage3_configuration.rds"
-)
-
-module_00_configuration_json <- file.path(
-  module_00_output_dir,
-  "stage3_configuration.json"
-)
-
-module_00_success_file <- file.path(
-  module_00_output_dir,
-  "_SUCCESS"
-)
-
-
-# =============================================================================
-# CONFIGURATION MANIFEST
-# =============================================================================
-
-stage3_configuration_manifest <- list(
-  stage =
-    "STAGE3",
-
-  module =
-    "MODULE_00",
-
-  model_contract =
-    "PARSNIP_MODEL_FIT_RDS_WITH_PREPARED_RECIPE_RDS",
-
-  ubj_required =
-    FALSE,
-
-  pipeline_module_name =
-    pipeline_module_name,
-
-  pipeline_execution_id =
-    pipeline_execution_id,
-
-  stage3_business_date =
-    stage3_business_date,
-
-  stage3_business_date_is_auto =
-    stage3_business_date_is_auto,
-
-  pipeline_run_timestamp =
-    as.character(pipeline_run_timestamp),
-
-  pipeline_run_date =
-    as.character(pipeline_run_date),
-
-  # The actual maximum input date is determined after data import in Module 01.
-  latest_input_date =
-    NA_character_,
-
-  latest_input_date_status =
-    "TO_BE_RESOLVED_IN_MODULE_01",
-
-  force_weekly_validation =
-    force_weekly_validation,
-
-  force_monthly_validation =
-    force_monthly_validation,
-
-  project_root =
-    project_root,
-
-  data_dir =
-    data_dir,
-
-  stage1_dir =
-    stage1_dir,
-
-  prior_rds_dir =
-    prior_rds_dir,
-
-  output_dir =
-    output_dir,
-
-  rds_dir =
-    rds_dir,
-
-  validation_dir =
-    validation_dir,
-
-  final_output_dir =
-    final_output_dir,
-
-  reports_dir =
-    reports_dir,
-
-  daily_report_dir =
-    daily_report_dir,
-
-  weekly_report_dir =
-    weekly_report_dir,
-
-  monthly_report_dir =
-    monthly_report_dir,
-
-  traffic_history_file =
-    traffic_history_file,
-
-  location_file =
-    location_file,
-
-  calendar_file =
-    calendar_file,
-
-  merch_positive_file =
-    merch_positive_file,
-
-  stage1_model_rds =
-    stage1_model_rds,
-
-  stage1_recipe_rds =
-    stage1_recipe_rds,
-
-  stage1_transaction_converter =
-    stage1_transaction_converter,
-
-  stage3_output_file =
-    stage3_output_file,
-
-  stage3_output_rds =
-    stage3_output_rds,
-
-  created_at =
-    as.character(
-      Sys.time()
-    )
-)
-
-
-# =============================================================================
-# SAVE MODULE 00 CONFIGURATION OUTPUTS
-# =============================================================================
-
-write_rds_safely(
-  stage3_configuration_manifest,
-  module_00_configuration_rds
-)
-
-write_json_safely(
-  stage3_configuration_manifest,
-  module_00_configuration_json
-)
-
-if (file.exists(module_00_success_file)) {
-  unlink(
-    module_00_success_file,
-    force = TRUE
-  )
-}
-
-writeLines(
-  c(
-    "STAGE3 MODULE 00 COMPLETE",
-    paste0(
-      "PIPELINE_EXECUTION_ID=",
-      pipeline_execution_id
-    ),
-    paste0(
-      "PIPELINE_MODULE_NAME=",
-      pipeline_module_name
-    ),
-    paste0(
-      "MODEL_CONTRACT=PARSNIP_MODEL_FIT_RDS_WITH_PREPARED_RECIPE_RDS"
-    ),
-    paste0(
-      "UBJ_REQUIRED=FALSE"
-    ),
-    paste0(
-      "PIPELINE_RUN_DATE=",
-      pipeline_run_date
-    ),
-    paste0(
-      "BUSINESS_DATE_PARAMETER=",
-      stage3_business_date
-    ),
-    paste0(
-      "BUSINESS_DATE_IS_AUTO=",
-      stage3_business_date_is_auto
-    ),
-    "LATEST_INPUT_DATE=TO_BE_RESOLVED_IN_MODULE_01",
-    paste0(
-      "CREATED_AT=",
-      Sys.time()
-    )
-  ),
-  con = module_00_success_file
-)
-
-required_module_00_outputs <- c(
-  module_00_configuration_rds,
-  module_00_configuration_json,
-  module_00_success_file
-)
-
-missing_module_00_outputs <- required_module_00_outputs[
-  !file.exists(required_module_00_outputs)
-]
-
-if (length(missing_module_00_outputs) > 0L) {
-  stop(
-    paste0(
-      "Module 00 output file(s) were not created:\n",
-      paste(
-        missing_module_00_outputs,
-        collapse = "\n"
-      )
-    ),
-    call. = FALSE
-  )
-}
-
-module_00_output_information <- file.info(
-  required_module_00_outputs
-)
-
-empty_module_00_outputs <- required_module_00_outputs[
-  is.na(module_00_output_information$size) |
-    module_00_output_information$size <= 0
-]
-
-if (length(empty_module_00_outputs) > 0L) {
-  stop(
-    paste0(
-      "Module 00 output file(s) are empty:\n",
-      paste(
-        empty_module_00_outputs,
-        collapse = "\n"
-      )
-    ),
-    call. = FALSE
-  )
-}
-
-
-# =============================================================================
 # FINAL CONFIGURATION SUMMARY
 # =============================================================================
 
 message("")
 message("========================================")
-message("STAGE 3 CONFIGURATION COMPLETE")
+message("STAGE 3 MODULE 00 CONFIGURATION COMPLETE")
 message("========================================")
-
-message(
-  "Model contract: PARSNIP MODEL_FIT RDS"
-)
-
-message(
-  "UBJ required: FALSE"
-)
-
-message(
-  "Prepared recipe required: TRUE"
-)
-
-message(
-  "Transaction converter required: TRUE"
-)
-
-message(
-  "Project root: ",
-  project_root
-)
-
-message(
-  "Reference data directory: ",
-  data_dir
-)
-
-message(
-  "Stage 1 directory: ",
-  stage1_dir
-)
-
-message(
-  "Stage 1 model RDS: ",
-  stage1_model_rds
-)
-
-message(
-  "Stage 1 prepared recipe RDS: ",
-  stage1_recipe_rds
-)
-
-message(
-  "Stage 1 transaction converter RDS: ",
-  stage1_transaction_converter
-)
-
-message(
-  "Output directory: ",
-  output_dir
-)
-
-message(
-  "Pipeline run date: ",
-  pipeline_run_date
-)
-
-message(
-  "BusinessDate parameter: ",
-  stage3_business_date
-)
-
-message(
-  "BusinessDate automatic mode: ",
-  stage3_business_date_is_auto
-)
-
-message(
-  "Latest input date: Resolved in Module 01 after data import"
-)
-
-message(
-  "RDS directory: ",
-  rds_dir
-)
-
-message(
-  "Validation directory: ",
-  validation_dir
-)
-
-message(
-  "Final output directory: ",
-  final_output_dir
-)
-
-message(
-  "Reports directory: ",
-  reports_dir
-)
-
-message(
-  "Configuration RDS: ",
-  module_00_configuration_rds
-)
-
-message(
-  "Configuration JSON: ",
-  module_00_configuration_json
-)
-
-message(
-  "Success marker: ",
-  module_00_success_file
-)
-
+message("Model contract: PARSNIP MODEL_FIT RDS")
+message("Prepared recipe required: TRUE")
+message("Transaction converter required: TRUE")
+message("UBJ required: FALSE")
+message("Reference data directory: ", data_dir)
+message("Stage 1 model RDS: ", stage1_model_rds)
+message("Stage 1 prepared recipe RDS: ", stage1_recipe_rds)
+message("Stage 1 transaction converter RDS: ", stage1_transaction_converter)
+message("Output directory: ", output_dir)
+message("RDS directory: ", rds_dir)
+message("Final output directory: ", final_output_dir)
 message("MODULE 00 COMPLETE")
