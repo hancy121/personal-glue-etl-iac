@@ -1,0 +1,60 @@
+
+name: Build and Push Traffic Model Image
+
+on:
+  push:
+    branches:
+      - traffic-model
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  build-push:
+    runs-on: ubuntu-latest
+    environment: dev
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Configure AWS Credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::992382587872:role/signet-gha-eadse-oidc-role
+          aws-region: us-east-2
+
+      - name: Login to Amazon ECR
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Download Module 00 from S3
+        run: |
+          mkdir -p traffic-model/Code
+
+          aws s3 cp \
+            s3://analytics-ea-ds-dev/ELASTICITY/Traffic_Model_Backfill/Code/00_packages_and_configuration.R \
+            traffic-model/Code/00_packages_and_configuration.R
+
+          echo "Verifying downloaded Module 00..."
+          test -s traffic-model/Code/00_packages_and_configuration.R
+
+          echo "Module 00 downloaded successfully."
+
+      - name: Build Docker Image
+        run: |
+          docker build \
+            -t signet-ea-pricing-models-sagemaker-pipeline:latest \
+            -f traffic-model/docker/Dockerfile \
+            traffic-model
+
+      - name: Tag Image
+        run: |
+          docker tag \
+            signet-ea-pricing-models-sagemaker-pipeline:latest \
+            992382587872.dkr.ecr.us-east-2.amazonaws.com/signet-ea-pricing-models-sagemaker-pipeline:latest
+
+      - name: Push Image
+        run: |
+          docker push \
+            992382587872.dkr.ecr.us-east-2.amazonaws.com/signet-ea-pricing-models-sagemaker-pipeline:latest
