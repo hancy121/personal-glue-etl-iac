@@ -4,7 +4,7 @@ cat("INSTALLING R PACKAGES\n")
 cat("====================================\n")
 
 # ------------------------------------------------------------
-# 1. Locate Module 00
+# 1. Read Module 00 downloaded from S3 by GitHub Actions
 # ------------------------------------------------------------
 
 pkg_file <- "Code/00_packages_and_configuration.R"
@@ -18,10 +18,10 @@ if (!file.exists(pkg_file)) {
   )
 }
 
-cat("Reading:", pkg_file, "\n")
+cat("Reading Module 00:", pkg_file, "\n")
 
 # ------------------------------------------------------------
-# 2. Parse Module 00 without executing it
+# 2. Parse Module 00 without executing the entire script
 # ------------------------------------------------------------
 
 parsed_code <- tryCatch(
@@ -29,7 +29,7 @@ parsed_code <- tryCatch(
   error = function(e) {
     stop(
       paste(
-        "Failed to parse Module 00:",
+        "Module 00 parsing failed:",
         conditionMessage(e)
       )
     )
@@ -37,23 +37,46 @@ parsed_code <- tryCatch(
 )
 
 # ------------------------------------------------------------
-# 3. Find required_packages assignment
+# 3. Recursively find required_packages assignment
 # ------------------------------------------------------------
+
+find_package_assignment <- function(expr) {
+
+  if (!is.call(expr)) {
+    return(NULL)
+  }
+
+  # Check whether this expression assigns required_packages
+  if (
+    length(expr) >= 3L &&
+    as.character(expr[[1]])[1] %in% c("<-", "=") &&
+    is.symbol(expr[[2]]) &&
+    identical(as.character(expr[[2]]), "required_packages")
+  ) {
+    return(expr[[3]])
+  }
+
+  # Search nested expressions
+  for (i in seq_along(expr)) {
+
+    result <- find_package_assignment(expr[[i]])
+
+    if (!is.null(result)) {
+      return(result)
+    }
+  }
+
+  NULL
+}
 
 package_expression <- NULL
 
 for (expr in parsed_code) {
 
-  if (
-    is.call(expr) &&
-    length(expr) >= 3L &&
-    as.character(expr[[1]])[1] %in% c("<-", "=") &&
-    identical(expr[[2]], as.name("required_packages"))
-  ) {
+  package_expression <- find_package_assignment(expr)
 
-    package_expression <- expr[[3]]
+  if (!is.null(package_expression)) {
     break
-
   }
 }
 
@@ -62,12 +85,15 @@ if (is.null(package_expression)) {
     paste(
       "Could not find required_packages assignment in",
       pkg_file,
-      ". Check the variable name in Module 00."
+      ". Verify the variable name in the S3 version of Module 00."
     )
   )
 }
 
-# Evaluate only the package vector expression
+# ------------------------------------------------------------
+# 4. Extract package names
+# ------------------------------------------------------------
+
 packages <- tryCatch(
   eval(package_expression, envir = baseenv()),
   error = function(e) {
@@ -91,7 +117,7 @@ if (
 packages <- unique(trimws(packages))
 
 if (any(packages == "")) {
-  stop("required_packages contains an empty package name.")
+  stop("required_packages contains empty package names.")
 }
 
 cat("\nPackages discovered:\n")
@@ -100,7 +126,7 @@ print(packages)
 cat("\nTotal packages:", length(packages), "\n")
 
 # ------------------------------------------------------------
-# 4. Identify missing packages
+# 5. Identify missing packages
 # ------------------------------------------------------------
 
 installed <- rownames(installed.packages())
@@ -114,56 +140,53 @@ cat("\nMissing packages:\n")
 print(missing_pkgs)
 
 # ------------------------------------------------------------
-# 5. Install missing packages
+# 6. Install missing packages
 # ------------------------------------------------------------
 
 failed_installs <- character(0)
 
-if (length(missing_pkgs) > 0L) {
+for (pkg in missing_pkgs) {
 
-  for (pkg in missing_pkgs) {
+  cat("\n====================================\n")
+  cat("INSTALLING:", pkg, "\n")
+  cat("====================================\n")
 
-    cat("\n====================================\n")
-    cat("INSTALLING:", pkg, "\n")
-    cat("====================================\n")
+  tryCatch({
 
-    tryCatch({
+    install.packages(
+      pkg,
+      repos = "https://cloud.r-project.org",
+      dependencies = TRUE
+    )
 
-      install.packages(
-        pkg,
-        repos = "https://cloud.r-project.org",
-        dependencies = TRUE
-      )
+    if (requireNamespace(pkg, quietly = TRUE)) {
 
-      if (requireNamespace(pkg, quietly = TRUE)) {
+      cat("INSTALLATION SUCCESS:", pkg, "\n")
 
-        cat("SUCCESS:", pkg, "\n")
+    } else {
 
-      } else {
-
-        cat("FAILED VERIFICATION:", pkg, "\n")
-        failed_installs <<- c(failed_installs, pkg)
-
-      }
-
-    }, error = function(e) {
-
-      cat(
-        "INSTALLATION ERROR:",
-        pkg,
-        ":",
-        conditionMessage(e),
-        "\n"
-      )
-
+      cat("INSTALLATION VERIFICATION FAILED:", pkg, "\n")
       failed_installs <<- c(failed_installs, pkg)
 
-    })
-  }
+    }
+
+  }, error = function(e) {
+
+    cat(
+      "INSTALLATION ERROR:",
+      pkg,
+      "-",
+      conditionMessage(e),
+      "\n"
+    )
+
+    failed_installs <<- c(failed_installs, pkg)
+
+  })
 }
 
 # ------------------------------------------------------------
-# 6. Final validation
+# 7. Final validation
 # ------------------------------------------------------------
 
 cat("\n====================================\n")
@@ -182,14 +205,12 @@ failed <- packages[
 failed <- unique(c(failed, failed_installs))
 
 if (length(failed) > 0L) {
-
   stop(
     paste(
       "PACKAGE_INSTALL_FAILURES:",
-      paste(unique(failed), collapse = ", ")
+      paste(failed, collapse = ", ")
     )
   )
-
 }
 
 cat("\n====================================\n")
