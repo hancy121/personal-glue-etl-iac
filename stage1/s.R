@@ -3,76 +3,106 @@ cat("====================================\n")
 cat("INSTALLING R PACKAGES\n")
 cat("====================================\n")
 
-# Module 00 package declaration
+# ------------------------------------------------------------
+# 1. Locate Module 00
+# ------------------------------------------------------------
+
 pkg_file <- "Code/00_packages_and_configuration.R"
 
 if (!file.exists(pkg_file)) {
-  stop(paste("Package file not found:", pkg_file))
-}
-
-# Read Module 00 and remove leading/trailing whitespace
-source_lines <- trimws(
-  readLines(pkg_file, warn = FALSE)
-)
-
-# Locate required_packages declaration
-start_line <- grep(
-  "^required_packages\\s*<-\\s*c\\s*\\(",
-  source_lines
-)
-
-if (length(start_line) != 1L) {
   stop(
     paste(
-      "Could not uniquely locate required_packages.",
-      "Matches found:", length(start_line)
+      "Module 00 not found:",
+      normalizePath(pkg_file, mustWork = FALSE)
     )
   )
 }
 
-# Locate the closing parenthesis
-remaining_lines <- seq(
-  from = start_line,
-  to = length(source_lines)
+cat("Reading:", pkg_file, "\n")
+
+# ------------------------------------------------------------
+# 2. Parse Module 00 without executing it
+# ------------------------------------------------------------
+
+parsed_code <- tryCatch(
+  parse(file = pkg_file),
+  error = function(e) {
+    stop(
+      paste(
+        "Failed to parse Module 00:",
+        conditionMessage(e)
+      )
+    )
+  }
 )
 
-closing_line <- remaining_lines[
-  grepl(
-    "^\\)\\s*,?\\s*(#.*)?$",
-    source_lines[remaining_lines]
-  )
-]
+# ------------------------------------------------------------
+# 3. Find required_packages assignment
+# ------------------------------------------------------------
 
-if (length(closing_line) == 0L) {
-  stop("Incomplete required_packages declaration.")
+package_expression <- NULL
+
+for (expr in parsed_code) {
+
+  if (
+    is.call(expr) &&
+    length(expr) >= 3L &&
+    as.character(expr[[1]])[1] %in% c("<-", "=") &&
+    identical(expr[[2]], as.name("required_packages"))
+  ) {
+
+    package_expression <- expr[[3]]
+    break
+
+  }
 }
 
-end_line <- closing_line[1]
+if (is.null(package_expression)) {
+  stop(
+    paste(
+      "Could not find required_packages assignment in",
+      pkg_file,
+      ". Check the variable name in Module 00."
+    )
+  )
+}
 
-# Extract package declaration block
-package_block <- source_lines[start_line:end_line]
-
-# Extract package names inside double quotes
-package_names <- unlist(
-  regmatches(
-    package_block,
-    gregexpr('"[^"]+"', package_block)
-  ),
-  use.names = FALSE
+# Evaluate only the package vector expression
+packages <- tryCatch(
+  eval(package_expression, envir = baseenv()),
+  error = function(e) {
+    stop(
+      paste(
+        "Failed to extract package list:",
+        conditionMessage(e)
+      )
+    )
+  }
 )
 
-packages <- unique(
-  gsub('"', "", package_names, fixed = TRUE)
-)
+if (
+  !is.character(packages) ||
+  length(packages) == 0L ||
+  anyNA(packages)
+) {
+  stop("required_packages must contain valid package names.")
+}
 
-if (length(packages) == 0L) {
-  stop("No packages found in required_packages.")
+packages <- unique(trimws(packages))
+
+if (any(packages == "")) {
+  stop("required_packages contains an empty package name.")
 }
 
 cat("\nPackages discovered:\n")
 print(packages)
 
-# Identify missing packages
+cat("\nTotal packages:", length(packages), "\n")
+
+# ------------------------------------------------------------
+# 4. Identify missing packages
+# ------------------------------------------------------------
+
 installed <- rownames(installed.packages())
 
 missing_pkgs <- setdiff(
@@ -83,57 +113,61 @@ missing_pkgs <- setdiff(
 cat("\nMissing packages:\n")
 print(missing_pkgs)
 
-# Install missing packages
+# ------------------------------------------------------------
+# 5. Install missing packages
+# ------------------------------------------------------------
+
 failed_installs <- character(0)
 
-for (pkg in missing_pkgs) {
+if (length(missing_pkgs) > 0L) {
 
-  cat("\n====================================\n")
-  cat("INSTALLING:", pkg, "\n")
-  cat("====================================\n")
+  for (pkg in missing_pkgs) {
 
-  tryCatch({
+    cat("\n====================================\n")
+    cat("INSTALLING:", pkg, "\n")
+    cat("====================================\n")
 
-    install.packages(
-      pkg,
-      repos = "https://cloud.r-project.org"
-    )
+    tryCatch({
 
-    # Verify installation
-    if (!requireNamespace(pkg, quietly = TRUE)) {
+      install.packages(
+        pkg,
+        repos = "https://cloud.r-project.org",
+        dependencies = TRUE
+      )
+
+      if (requireNamespace(pkg, quietly = TRUE)) {
+
+        cat("SUCCESS:", pkg, "\n")
+
+      } else {
+
+        cat("FAILED VERIFICATION:", pkg, "\n")
+        failed_installs <<- c(failed_installs, pkg)
+
+      }
+
+    }, error = function(e) {
+
+      cat(
+        "INSTALLATION ERROR:",
+        pkg,
+        ":",
+        conditionMessage(e),
+        "\n"
+      )
+
       failed_installs <<- c(failed_installs, pkg)
-      cat("INSTALLATION VERIFICATION FAILED:", pkg, "\n")
-    } else {
-      cat("INSTALLATION SUCCESS:", pkg, "\n")
-    }
 
-  }, error = function(e) {
-
-    failed_installs <<- c(failed_installs, pkg)
-
-    cat(
-      "INSTALLATION ERROR:",
-      pkg,
-      "-",
-      conditionMessage(e),
-      "\n"
-    )
-  })
+    })
+  }
 }
 
-# Stop if any package installation failed
-if (length(failed_installs) > 0L) {
-  stop(
-    paste(
-      "PACKAGE_INSTALL_FAILURES:",
-      paste(unique(failed_installs), collapse = ", ")
-    )
-  )
-}
+# ------------------------------------------------------------
+# 6. Final validation
+# ------------------------------------------------------------
 
-# Final package validation
 cat("\n====================================\n")
-cat("VALIDATING ALL REQUIRED PACKAGES\n")
+cat("VALIDATING REQUIRED PACKAGES\n")
 cat("====================================\n")
 
 failed <- packages[
@@ -145,13 +179,17 @@ failed <- packages[
   )
 ]
 
+failed <- unique(c(failed, failed_installs))
+
 if (length(failed) > 0L) {
+
   stop(
     paste(
-      "FAILED_PACKAGES:",
-      paste(failed, collapse = ", ")
+      "PACKAGE_INSTALL_FAILURES:",
+      paste(unique(failed), collapse = ", ")
     )
   )
+
 }
 
 cat("\n====================================\n")
