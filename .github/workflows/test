@@ -1,0 +1,492 @@
+I reviewed the uploaded versions of Modules 00–09. Below are **path-only changes**. I am not changing preprocessing, feature engineering, model training, prediction, validation calculations, or business logic.
+
+There is one architectural requirement: changing R paths alone is insufficient. Your pipeline must pass every upstream module whose artifacts a downstream module reads.
+
+## 1. Standard path convention
+
+Your current Module 01 saves artifacts under:
+
+```
+/opt/ml/processing/output/model/rds/module01/
+```
+
+Keep each module's output under the same structure:
+
+```
+/opt/ml/processing/output/model/rds/moduleXX/
+```
+
+For upstream inputs, use:
+
+```
+/opt/ml/processing/input/upstream/moduleXX/model/rds/moduleXX/
+```
+
+Here, `moduleXX` is a separate mount for the corresponding upstream module's S3 output.
+
+The pipeline must mount each module's output separately. Do not mount multiple modules to the same directory.
+
+## 2. Module-by-module changes
+
+### Module 00 — `00_packages_and_configuration.R`
+
+**Current output configuration:** Your `rds_output_dir` is built from `output_dir/model/rds`. That is correct. Do not change it.
+
+Add this after the `input_data_dir` configuration:
+
+```
+upstream_artifacts_dir <- get_env(
+  "UPSTREAM_ARTIFACTS_DIR",
+  "/opt/ml/processing/input/upstream"
+)
+```
+
+This defines the common root for upstream module inputs. It does not change where the current module writes outputs.
+
+(Keep output paths unchanged)
+
+### Module 01 — `01_data_import_and_preprocessing.R`
+
+Your output path is already correct:
+
+```
+module_01_output_dir <- file.path(
+  rds_output_dir,
+  "module01"
+)
+```
+
+**No replacement required.**
+
+It should continue saving the six RDS files into `model/rds/module01`.
+
+### Module 02 — `02_available_traffic_locations.R`
+
+Your current upstream path block has three problems:
+
+- `UPATREAM_ARTIFACTS_DIR` is misspelled.
+- The `file.path()` call is missing commas.
+- The path must include the separate Module 01 mount.
+
+Replace lines 63–73 with:
+
+```
+module_01_output_dir <- file.path(
+  upstream_artifacts_dir,
+  "module01",
+  "model",
+  "rds",
+  "module01"
+)
+```
+
+Keep the following filenames unchanged:
+
+```
+full_traffic_history_rds <- file.path(
+  module_01_output_dir,
+  "full_traffic_history.rds"
+)
+
+location_tbl_rds <- file.path(
+  module_01_output_dir,
+  "location_tbl.rds"
+)
+```
+
+Keep the Module 02 output path unchanged:
+
+```
+module_02_output_dir <- file.path(
+  rds_output_dir,
+  "module02"
+)
+```
+
+### Module 03 — `03_transaction_converter_preprocessing.R`
+
+Currently, Module 03 reads Module 01 from its own `rds_output_dir`. That is incorrect because Module 01 is a separate Processing job.
+
+Replace lines 63–66:
+
+```
+module_01_output_dir <- file.path(
+  rds_output_dir,
+  "module01"
+)
+```
+
+With:
+
+```
+module_01_output_dir <- file.path(
+  upstream_artifacts_dir,
+  "module01",
+  "model",
+  "rds",
+  "module01"
+)
+```
+
+Keep the existing filenames and Module 03 output path unchanged.
+
+### Module 04 — `04_complete_store_day_calendar.R`
+
+Module 04 reads artifacts from Modules 01, 02 and 03. All three currently use the local `rds_output_dir`.
+
+Replace lines 24–37:
+
+```
+module_01_dir <- file.path(
+  upstream_artifacts_dir,
+  "module01",
+  "model",
+  "rds",
+  "module01"
+)
+
+module_02_dir <- file.path(
+  upstream_artifacts_dir,
+  "module02",
+  "model",
+  "rds",
+  "module02"
+)
+
+module_03_dir <- file.path(
+  upstream_artifacts_dir,
+  "module03",
+  "model",
+  "rds",
+  "module03"
+)
+```
+
+Keep the existing `required_input_files` block and its filenames unchanged.
+
+Keep Module 04's output directory unchanged:
+
+```
+module_04_output_dir <- file.path(
+  rds_output_dir,
+  "module04"
+)
+```
+
+### Module 05 — `05_traffic_feature_checkpoint.R`
+
+Module 05 reads Module 04's output from its own local output directory.
+
+Replace the existing `module_04_file` block:
+
+```
+module_04_file <- file.path(
+  rds_output_dir,
+  "module04",
+  "traff_tbl_all.rds"
+)
+```
+
+With:
+
+```
+module_04_file <- file.path(
+  upstream_artifacts_dir,
+  "module04",
+  "model",
+  "rds",
+  "module04",
+  "traff_tbl_all.rds"
+)
+```
+
+Keep Module 05's output directory unchanged:
+
+```
+module_05_output_dir <- file.path(
+  rds_output_dir,
+  "module05"
+)
+```
+
+### Module 06 — `06_prepare_training_validation.R`
+
+Module 06 reads the Module 05 feature dataset.
+
+Replace the existing `module_05_file` block:
+
+```
+module_05_file <- file.path(
+  rds_output_dir,
+  "module05",
+  "traff_tbl_featured.rds"
+)
+```
+
+With:
+
+```
+module_05_file <- file.path(
+  upstream_artifacts_dir,
+  "module05",
+  "model",
+  "rds",
+  "module05",
+  "traff_tbl_featured.rds"
+)
+```
+
+Keep Module 06's output directory unchanged:
+
+```
+module_06_output_dir <- file.path(
+  rds_output_dir,
+  "module06"
+)
+```
+
+### Module 07 — `07_model_tuning_and_training.R`
+
+Module 07 reads three artifacts from Module 06.
+
+Replace:
+
+```
+module_06_dir <- file.path(
+  rds_output_dir,
+  "module06"
+)
+```
+
+With:
+
+```
+module_06_dir <- file.path(
+  upstream_artifacts_dir,
+  "module06",
+  "model",
+  "rds",
+  "module06"
+)
+```
+
+There is another path issue here: Module 07 saves its model and prepared recipe in the root `rds_output_dir`, rather than inside its own module folder.
+
+For the model and recipe outputs, **do not move them** in this path-only change. Their current locations must be accounted for in the Module 07 S3 output mount.
+
+Keep this output directory unchanged:
+
+```
+module_07_dir <- file.path(
+  rds_output_dir,
+  "module07"
+)
+```
+
+### Module 08 — `08_model_prediction_and_final_output.R`
+
+Module 08 needs artifacts from both Module 06 and Module 07.
+
+**A. Replace the Module 06 directory block:**
+
+```
+module_06_dir <- file.path(
+  upstream_artifacts_dir,
+  "module06",
+  "model",
+  "rds",
+  "module06"
+)
+```
+
+**B. Replace the `missing_days_recipe_rds` block:**
+
+```
+module_07_model_dir <- file.path(
+  upstream_artifacts_dir,
+  "module07",
+  "model",
+  "rds"
+)
+
+missing_days_recipe_rds <- file.path(
+  module_07_model_dir,
+  paste0(
+    "missing_days_recipe_prep_",
+    model_version,
+    ".rds"
+  )
+)
+```
+
+**C. Before the existing `validate_file(model_rds_file, ...)` call, add:**
+
+```
+model_rds_file <- file.path(
+  module_07_model_dir,
+  paste0(
+    "official_missing_days_model_merch_",
+    model_version,
+    ".rds"
+  )
+)
+```
+
+Keep Module 08's output directory unchanged:
+
+```
+module_08_dir <- file.path(
+  rds_output_dir,
+  "module08"
+)
+```
+
+### Module 09 — `09_model_validation.R`
+
+Module 09 needs artifacts from Modules 06, 07 and 08.
+
+Replace the existing directory definitions at lines 20–33:
+
+```
+module_06_dir <- file.path(
+  upstream_artifacts_dir,
+  "module06",
+  "model",
+  "rds",
+  "module06"
+)
+
+module_07_dir <- file.path(
+  upstream_artifacts_dir,
+  "module07",
+  "model",
+  "rds",
+  "module07"
+)
+
+module_08_dir <- file.path(
+  upstream_artifacts_dir,
+  "module08",
+  "model",
+  "rds",
+  "module08"
+)
+```
+
+**Important:** Module 07 saves its main model and prepared recipe in the root of `model/rds`, not inside `module07`.
+
+Replace the `recipe_file` block with:
+
+```
+module_07_model_dir <- file.path(
+  upstream_artifacts_dir,
+  "module07",
+  "model",
+  "rds"
+)
+
+recipe_file <- file.path(
+  module_07_model_dir,
+  paste0(
+    "missing_days_recipe_prep_",
+    model_version,
+    ".rds"
+  )
+)
+```
+
+Before `required_artifacts`, define the model paths:
+
+```
+model_rds_file <- file.path(
+  module_07_model_dir,
+  paste0(
+    "official_missing_days_model_merch_",
+    model_version,
+    ".rds"
+  )
+)
+
+model_json_file <- file.path(
+  module_07_model_dir,
+  paste0(
+    "official_missing_days_model_merch_",
+    model_version,
+    ".json"
+  )
+)
+
+model_ubj_file <- file.path(
+  upstream_artifacts_dir,
+  "module07",
+  "model",
+  "ubj",
+  paste0(
+    "official_missing_days_model_merch_",
+    model_version,
+    ".ubj"
+  )
+)
+```
+
+**Module 09 final CSV:** Your Module 08 script writes this under `data/`, not `model/rds/`. Therefore, the existing `final_model1_csv_file` path from Module 00 must be overridden in Module 09:
+
+```
+final_model1_csv_file <- file.path(
+  upstream_artifacts_dir,
+  "module08",
+  "data",
+  basename(final_model1_csv_file)
+)
+```
+
+The remaining Module 09 paths for training data, metrics, and final RDS can stay as written, using the corrected module directories above.
+
+---
+
+## 3. Pipeline Python changes are mandatory
+
+Your current pipeline passes only the immediately preceding module's output. That is not sufficient.
+
+Use these upstream dependencies:
+
+| Processing step | Upstream modules that must be mounted |
+| --------------- | ------------------------------------- |
+| Module 01       | None                                  |
+| Module 02       | 01                                    |
+| Module 03       | 01, 02                                |
+| Module 04       | 01, 02, 03                            |
+| Module 05       | 04                                    |
+| Module 06       | 05                                    |
+| Module 07       | 06                                    |
+| Module 08       | 06, 07                                |
+| Module 09       | 06, 07, 08                            |
+
+Each input must have a distinct destination:
+
+```
+/opt/ml/processing/input/upstream/module01
+/opt/ml/processing/input/upstream/module02
+/opt/ml/processing/input/upstream/module03
+...
+```
+
+Set the common environment variable in your Python processor:
+
+```
+"UPSTREAM_ARTIFACTS_DIR":    "/opt/ml/processing/input/upstream",
+```
+
+The source for each mount must be the corresponding earlier step's `module-artifacts` S3 output.
+
+## 4. Important path details to verify
+
+Before deploying, verify these three details:
+
+1. Module 01 output actually contains `model/rds/module01/`.
+2. Module 07 output actually contains the model RDS and recipe in `model/rds/`, and UBJ in `model/ubj/`.
+3. Module 08 output contains the final CSV under `data/` and the final RDS under `model/rds/module08/`.
+
+The paths above assume those exact structures, based on your uploaded scripts.
+
+**Do not deploy yet.** These are path corrections, not proof that the pipeline will run without errors. The Docker entrypoint and the final SageMaker input/output wiring still need to be checked. I have deliberately left all non-path code unchanged.
