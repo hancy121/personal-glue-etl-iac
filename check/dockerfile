@@ -1,3 +1,4 @@
+
 FROM rocker/r-ver:4.4.2
 
 LABEL org.opencontainers.image.title="Elasticity Model 1"
@@ -5,32 +6,14 @@ LABEL org.opencontainers.image.description="Production Missing Days Model Refres
 LABEL elasticity.pipeline="Traffic_Model_Backfill"
 LABEL elasticity.environment="prod"
 
+# =============================================================================
+# OPERATING SYSTEM CONFIGURATION
+# =============================================================================
+
 ENV DEBIAN_FRONTEND=noninteractive
 ENV TZ=UTC
 ENV LANG=C.UTF-8
 ENV LC_ALL=C.UTF-8
-
-
-ENV PIPELINE_ENVIRONMENT=prod
-ENV RUN_MODE=sample
-ENV MODEL_VERSION=Q4_2026
-ENV MODEL_DATA_START_DATE=2021-02-01
-ENV MODEL_REFRESH_CUTOFF_DATE=2026-01-01
-ENV MINIMUM_FISCAL_YEAR=2020
-ENV CALENDAR_MINIMUM_FISCAL_YEAR=2017
-ENV TRAINING_SAMPLE_SIZE=50000
-ENV VALIDATION_SAMPLE_SIZE=10000
-ENV TRAINING_SPLIT_PROPORTION=0.70
-ENV TRAINING_SEED=123
-ENV XGBOOST_TREE_COUNT=500
-ENV CROSS_VALIDATION_FOLDS=5
-ENV TUNING_GRID_SIZE=50
-ENV PARALLEL_WORKERS=2
-ENV PROMOTE_OUTPUTS=false
-ENV RUN_EXPLAINABILITY=false
-ENV MODULE_NAME=ALL
-
-# Limit compilation concurrency to reduce memory pressure.
 ENV MAKEFLAGS=-j1
 
 # =============================================================================
@@ -77,8 +60,8 @@ RUN apt-get update && \
 # =============================================================================
 # R INSTALLATION HELPER
 #
-# Retries missing packages three times. The build still fails if a required
-# package is unavailable after all attempts.
+# Retries missing packages three times.
+# The Docker build fails if a required package remains unavailable.
 # =============================================================================
 
 RUN cat > /tmp/install_required_packages.R <<'RSCRIPT'
@@ -98,6 +81,7 @@ install_required_packages <- function(
   packages <- unique(packages)
 
   for (attempt in seq_len(attempts)) {
+
     missing <- packages[
       !vapply(
         packages,
@@ -157,6 +141,7 @@ install_required_packages <- function(
   }
 
   for (package_name in packages) {
+
     suppressPackageStartupMessages(
       library(
         package_name,
@@ -182,7 +167,7 @@ install_required_packages <- function(
 RSCRIPT
 
 # =============================================================================
-# FS FIRST
+# FS PACKAGE
 #
 # fs requires the libuv header supplied by libuv1-dev.
 # =============================================================================
@@ -243,24 +228,18 @@ install_required_packages( \
 RUN Rscript --vanilla -e '\
 source("/tmp/install_required_packages.R"); \
 install_required_packages( \
-  packages = c( \
-    "tune" \
-  ), \
+  packages = c("tune"), \
   group_name = "TUNING" \
 )'
 
 # =============================================================================
-# TIDYMODELS META-PACKAGE
-#
-# Module 00 explicitly requires tidymodels, so install and load it.
+# TIDYMODELS
 # =============================================================================
 
 RUN Rscript --vanilla -e '\
 source("/tmp/install_required_packages.R"); \
 install_required_packages( \
-  packages = c( \
-    "tidymodels" \
-  ), \
+  packages = c("tidymodels"), \
   group_name = "TIDYMODELS" \
 )'
 
@@ -282,12 +261,27 @@ install_required_packages( \
 )'
 
 # =============================================================================
-# COPY PRODUCTION SOURCE
+# COPY APPLICATION SOURCE
 #
-# This is the image's build-time application location. The SageMaker pipeline
-# passes the matching CODE_DIR value at runtime. Processing input/output mount
-# paths are not configured in this image.
+# These are image build-time locations, not SageMaker Processing
+# input/output mount configurations.
+#
+# The SageMaker pipeline supplies CODE_DIR at runtime.
+# CODE_DIR must match the application source destination below.
 # =============================================================================
 
 COPY Code/ /opt/ml/processing/code/
-COPY
+
+# =============================================================================
+# COPY ENTRYPOINT
+# =============================================================================
+
+COPY entrypoint.sh /usr/local/bin/model1-entrypoint
+
+RUN chmod +x /usr/local/bin/model1-entrypoint
+
+# =============================================================================
+# CONTAINER ENTRYPOINT
+# =============================================================================
+
+ENTRYPOINT ["/usr/local/bin/model1-entrypoint"]
