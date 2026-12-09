@@ -1,0 +1,673 @@
+name: Deploy Prod Elasticity Model 1 Pipeline
+
+on:
+  workflow_dispatch:
+    inputs:
+      create_pipeline:
+        description: "Create or update the Prod SageMaker Pipeline"
+        required: true
+        default: true
+        type: boolean
+
+      start_sample_run:
+        description: "Start a sample execution after deployment"
+        required: true
+        default: false
+        type: boolean
+
+      processing_instance_type:
+        description: "Prod SageMaker Processing instance type"
+        required: true
+        default: "ml.m5.4xlarge"
+        type: string
+
+  push:
+    branches:
+      - EA-Fleet-Analysis-Deploy-1
+    paths:
+      - ".github/workflows/deploy_prod_model1_pipeline.yml"
+      - "traffic-model/Dockerfile"
+      - "traffic-model/entrypoint.sh"
+      - "traffic-model/pipeline/**"
+      - "traffic-model/Code/**"
+
+permissions:
+  id-token: write
+  contents: read
+
+concurrency:
+  group: prod-elasticity-model1-deployment
+  cancel-in-progress: false
+
+env:
+  # ============================================================
+  # PRODUCTION AWS ENVIRONMENT
+  # ============================================================
+
+  AWS_REGION: us-east-2
+  PROD_ACCOUNT_ID: "654654263141"
+
+  # GitHub assumes this role to perform the production deployment.
+  GITHUB_OIDC_ROLE_ARN: arn:aws:iam::654654263141:role/signet-gha-eadse-oidc-role
+
+  # SageMaker Processing jobs use this execution role.
+  SAGEMAKER_EXECUTION_ROLE_NAME: signet-role-sagemaker
+  SAGEMAKER_EXECUTION_ROLE_ARN: arn:aws:iam::654654263141:role/signet-role-sagemaker
+
+  # ============================================================
+  # PRODUCTION ECR AND SAGEMAKER
+  # ============================================================
+
+  ECR_REPOSITORY: elasticity-model1-r-processing
+  PIPELINE_NAME: elasticity-model1-prod
+
+  # ============================================================
+  # PRODUCTION S3 LOCATIONS
+  # ============================================================
+
+  PROD_BUCKET: analytics-ea-ds-prod
+  PROD_ROOT_PREFIX: Elasticity
+
+  MODEL1_CODE_S3_URI: s3://analytics-ea-ds-prod/Elasticity/Traffic_Model_Backfill/Code/
+
+  REFERENCE_DATA_S3_URI: s3://analytics-ea-ds-prod/Elasticity/input_output/reference_data/
+
+  MODEL1_OUTPUT_ROOT: s3://analytics-ea-ds-prod/Elasticity/input_output/model1output/pipeline-runs
+
+  STAGE1_CARRY_FORWARD_S3_URI: s3://analytics-ea-ds-prod/Elasticity/input_output/reference_data/stage1
+
+  DEFAULT_PROCESSING_VOLUME_SIZE_GB: "100"
+
+jobs:
+  deploy-prod-model1:
+    name: Build Image and Deploy Prod Model 1
+    runs-on: ubuntu-latest
+    environment: prod
+    timeout-minutes: 180
+
+    steps:
+      # ============================================================
+      # 1. CHECKOUT APPROVED PRODUCTION BRANCH
+      # ============================================================
+
+      - name: Checkout approved production branch
+        uses: actions/checkout@v4
+        with:
+          ref: EA-Fleet-Analysis-Deploy-1
+          fetch-depth: 1
+
+      - name: Verify production branch and deployment files
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          EXPECTED_BRANCH="EA-Fleet-Analysis-Deploy-1"
+          ACTUAL_BRANCH="$(git branch --show-current)"
+
+          echo "Expected branch: ${EXPECTED_BRANCH}"
+          echo "Actual branch:   ${ACTUAL_BRANCH}"
+          echo "Commit:          $(git rev-parse HEAD)"
+
+          if [[ "${ACTUAL_BRANCH}" != "${EXPECTED_BRANCH}" ]]; then
+            echo "ERROR: Production deployment is running from the wrong branch."
+            exit 1
+          fi
+
+          REQUIRED_DEPLOYMENT_FILES=(
+            ".github/workflows/deploy_prod_model1_pipeline.yml"
+            "traffic-model/Dockerfile"
+            "traffic-model/entrypoint.sh"
+            "traffic-model/pipeline/create_or_update_pipeline.py"
+          )
+
+          for FILE_PATH in "${REQUIRED_DEPLOYMENT_FILES[@]}"; do
+            if [[ ! -s "${FILE_PATH}" ]]; then
+              echo "ERROR: Required deployment file is missing or empty:"
+              echo "${FILE_PATH}"
+              exit 1
+            fi
+          done
+
+          echo "Production branch and deployment files verified."
+
+      # ============================================================
+      # 2. AUTHENTICATE TO PRODUCTION AWS USING OIDC
+      # ============================================================
+
+      - name: Configure Prod AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ env.GITHUB_OIDC_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+          role-session-name: GitHubDeployProdElasticityModel1
+          role-duration-seconds: 3600
+          mask-aws-account-id: false
+
+      - name: Verify Prod AWS account and role
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          CURRENT_ACCOUNT="$(
+            aws sts get-caller-identity \
+              --query Account \
+              --output text
+          )"
+
+          CURRENT_ARN="$(
+            aws sts get-caller-identity \
+              --query Arn \
+              --output text
+          )"
+
+          EXPECTED_ROLE_FRAGMENT="assumed-role/signet-gha-eadse-oidc-role/"
+
+          echo "Expected Prod account: ${PROD_ACCOUNT_ID}"
+          echo "Current AWS account:   ${CURRENT_ACCOUNT}"
+          echo "Current caller ARN:    ${CURRENT_ARN}"
+
+          if [[ "${CURRENT_ACCOUNT}" != "${PROD_ACCOUNT_ID}" ]]; then
+            echo "ERROR: GitHub authenticated to the wrong AWS account."
+            exit 1
+          fi
+
+          if [[ "${CURRENT_ARN}" != *"${EXPECTED_ROLE_FRAGMENT}"* ]]; then
+            echo "ERROR: GitHub did not assume the expected Prod OIDC role."
+            exit 1
+          fi
+
+          echo "Production AWS account and OIDC role verified."
+
+      # ============================================================
+      # 3. VERIFY PRODUCTION AWS RESOURCES
+      # ============================================================
+
+      - name: Verify Prod ECR repository
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          EXPECTED_REPOSITORY_ARN="arn:aws:ecr:${AWS_REGION}:${PROD_ACCOUNT_ID}:repository/${ECR_REPOSITORY}"
+          EXPECTED_REPOSITORY_URI="${PROD_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com/${ECR_REPOSITORY}"
+
+          ACTUAL_REPOSITORY_ARN="$(
+            aws ecr describe-repositories \
+              --repository-names "${ECR_REPOSITORY}" \
+              --region "${AWS_REGION}" \
+              --query 'repositories[0].repositoryArn' \
+              --output text
+          )"
+
+          ACTUAL_REPOSITORY_URI="$(
+            aws ecr describe-repositories \
+              --repository-names "${ECR_REPOSITORY}" \
+              --region "${AWS_REGION}" \
+              --query 'repositories[0].repositoryUri' \
+              --output text
+          )"
+
+          echo "Expected ECR ARN: ${EXPECTED_REPOSITORY_ARN}"
+          echo "Actual ECR ARN:   ${ACTUAL_REPOSITORY_ARN}"
+          echo "Expected ECR URI: ${EXPECTED_REPOSITORY_URI}"
+          echo "Actual ECR URI:   ${ACTUAL_REPOSITORY_URI}"
+
+          if [[ "${ACTUAL_REPOSITORY_ARN}" != "${EXPECTED_REPOSITORY_ARN}" ]]; then
+            echo "ERROR: Unexpected ECR repository ARN."
+            exit 1
+          fi
+
+          if [[ "${ACTUAL_REPOSITORY_URI}" != "${EXPECTED_REPOSITORY_URI}" ]]; then
+            echo "ERROR: Unexpected ECR repository URI."
+            exit 1
+          fi
+
+      - name: Verify Prod SageMaker execution role
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          ACTUAL_ROLE_ARN="$(
+            aws iam get-role \
+              --role-name "${SAGEMAKER_EXECUTION_ROLE_NAME}" \
+              --query 'Role.Arn' \
+              --output text
+          )"
+
+          if [[ "${ACTUAL_ROLE_ARN}" != "${SAGEMAKER_EXECUTION_ROLE_ARN}" ]]; then
+            echo "ERROR: Unexpected SageMaker execution role."
+            echo "Expected: ${SAGEMAKER_EXECUTION_ROLE_ARN}"
+            echo "Actual:   ${ACTUAL_ROLE_ARN}"
+            exit 1
+          fi
+
+          echo "Production SageMaker execution role verified."
+
+      - name: Verify Prod S3 locations
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          aws s3api head-bucket \
+            --bucket "${PROD_BUCKET}"
+
+          CODE_OBJECT_COUNT="$(
+            aws s3api list-objects-v2 \
+              --bucket "${PROD_BUCKET}" \
+              --prefix "${PROD_ROOT_PREFIX}/Traffic_Model_Backfill/Code/" \
+              --query 'length(Contents[?ends_with(Key, `.R`)])' \
+              --output text
+          )"
+
+          REFERENCE_OBJECT_COUNT="$(
+            aws s3api list-objects-v2 \
+              --bucket "${PROD_BUCKET}" \
+              --prefix "${PROD_ROOT_PREFIX}/input_output/reference_data/" \
+              --query 'length(Contents)' \
+              --output text
+          )"
+
+          echo "Production R code objects:    ${CODE_OBJECT_COUNT}"
+          echo "Production reference objects: ${REFERENCE_OBJECT_COUNT}"
+          echo "Stage 1 carry-forward root:   ${STAGE1_CARRY_FORWARD_S3_URI}"
+
+          if [[ "${CODE_OBJECT_COUNT}" == "0" || "${CODE_OBJECT_COUNT}" == "None" ]]; then
+            echo "ERROR: Production Model 1 R code was not found."
+            exit 1
+          fi
+
+          if [[ "${REFERENCE_OBJECT_COUNT}" == "0" || "${REFERENCE_OBJECT_COUNT}" == "None" ]]; then
+            echo "ERROR: Production reference data was not found."
+            exit 1
+          fi
+
+      # ============================================================
+      # 4. DOWNLOAD CURRENT MODEL 1 R CODE FROM PRODUCTION S3
+      # ============================================================
+
+      - name: Download Model 1 R code from Prod S3
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          rm -rf traffic-model/Code
+          mkdir -p traffic-model/Code
+
+          aws s3 sync \
+            "${MODEL1_CODE_S3_URI}" \
+            traffic-model/Code/ \
+            --region "${AWS_REGION}" \
+            --exclude "*" \
+            --include "*.R" \
+            --only-show-errors
+
+          rm -rf traffic-model/Code/.ipynb_checkpoints
+
+          echo "Downloaded Model 1 files:"
+
+          find traffic-model/Code \
+            -maxdepth 1 \
+            -type f \
+            -name "*.R" \
+            -printf '%f\n' |
+          sort
+
+      - name: Validate Model 1 source inventory
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          REQUIRED_FILES=(
+            "00_packages_and_configuration.R"
+            "01_data_import_and_preprocessing.R"
+            "02_available_traffic_locations.R"
+            "03_transaction_converter_preprocessing.R"
+            "04_complete_store_day_calendar.R"
+            "05_traffic_feature_checkpoint.R"
+            "06_prepare_training_validation.R"
+            "07_model_tuning_and_training.R"
+            "08_model_prediction_and_final_output.R"
+            "09_model_validation.R"
+            "run_model1.R"
+          )
+
+          for FILE_NAME in "${REQUIRED_FILES[@]}"; do
+            FILE_PATH="traffic-model/Code/${FILE_NAME}"
+
+            if [[ ! -s "${FILE_PATH}" ]]; then
+              echo "ERROR: Required production R file is missing or empty:"
+              echo "${FILE_PATH}"
+              exit 1
+            fi
+          done
+
+          ACTUAL_R_COUNT="$(
+            find traffic-model/Code \
+              -maxdepth 1 \
+              -type f \
+              -name "*.R" |
+            wc -l |
+            tr -d ' '
+          )"
+
+          if [[ "${ACTUAL_R_COUNT}" -ne 11 ]]; then
+            echo "ERROR: Expected exactly 11 active R files."
+            echo "Actual count: ${ACTUAL_R_COUNT}"
+            exit 1
+          fi
+
+          if grep -RInE \
+            'U:/|//nas01|analytics-ea-ds-dev|/workspace' \
+            traffic-model/Code \
+            --include="*.R"; then
+
+            echo "ERROR: Development, Windows, NAS, or workspace paths remain."
+            exit 1
+          fi
+
+          echo "Production R source inventory verified."
+
+      # ============================================================
+      # 5. VERIFY DOCKER AND PIPELINE FILES BEFORE BUILD
+      # ============================================================
+
+      - name: Verify Docker and Pipeline deployment files
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          REQUIRED_FILES=(
+            "traffic-model/Dockerfile"
+            "traffic-model/entrypoint.sh"
+            "traffic-model/pipeline/create_or_update_pipeline.py"
+          )
+
+          for FILE_PATH in "${REQUIRED_FILES[@]}"; do
+            if [[ ! -s "${FILE_PATH}" ]]; then
+              echo "ERROR: Required deployment file is missing or empty:"
+              echo "${FILE_PATH}"
+              exit 1
+            fi
+          done
+
+          echo "Deployment file inventory:"
+
+          find traffic-model \
+            -maxdepth 2 \
+            -type f \
+            -printf '%p %s bytes\n' |
+          sort
+
+          echo
+          echo "Dockerfile first lines:"
+          sed -n '1,15p' traffic-model/Dockerfile
+
+      # ============================================================
+      # 6. CREATE UNIQUE IMMUTABLE PRODUCTION IMAGE TAG
+      # ============================================================
+
+      - name: Create immutable Prod image metadata
+        id: image
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          SHORT_SHA="${GITHUB_SHA:0:8}"
+          IMAGE_TAG="prod-model1-${SHORT_SHA}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+
+          ECR_REGISTRY="${PROD_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com"
+          IMAGE_URI="${ECR_REGISTRY}/${ECR_REPOSITORY}:${IMAGE_TAG}"
+
+          if [[ "${IMAGE_URI}" != "${PROD_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com/"* ]]; then
+            echo "ERROR: Generated image is not in the Prod account."
+            exit 1
+          fi
+
+          echo "image_tag=${IMAGE_TAG}" >> "${GITHUB_OUTPUT}"
+          echo "image_uri=${IMAGE_URI}" >> "${GITHUB_OUTPUT}"
+
+          echo "IMAGE_TAG=${IMAGE_TAG}" >> "${GITHUB_ENV}"
+          echo "IMAGE_URI=${IMAGE_URI}" >> "${GITHUB_ENV}"
+
+          echo "Production image tag: ${IMAGE_TAG}"
+          echo "Production image URI: ${IMAGE_URI}"
+
+      # ============================================================
+      # 7. BUILD AND PUSH PRODUCTION IMAGE
+      # ============================================================
+
+      - name: Log in to Prod Amazon ECR
+        uses: aws-actions/amazon-ecr-login@v2
+        with:
+          registries: ${{ env.PROD_ACCOUNT_ID }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build and push Prod Model 1 image
+        uses: docker/build-push-action@v6
+        with:
+          context: ./traffic-model
+          file: ./traffic-model/Dockerfile
+          push: true
+          tags: ${{ steps.image.outputs.image_uri }}
+          provenance: false
+          sbom: false
+          cache-from: type=gha,scope=prod-elasticity-model1-r
+          cache-to: type=gha,mode=max,scope=prod-elasticity-model1-r
+
+      - name: Verify image in Prod ECR
+        shell: bash
+        env:
+          IMAGE_TAG: ${{ steps.image.outputs.image_tag }}
+          IMAGE_URI: ${{ steps.image.outputs.image_uri }}
+        run: |
+          set -euo pipefail
+
+          IMAGE_DIGEST="$(
+            aws ecr describe-images \
+              --repository-name "${ECR_REPOSITORY}" \
+              --image-ids imageTag="${IMAGE_TAG}" \
+              --region "${AWS_REGION}" \
+              --query 'imageDetails[0].imageDigest' \
+              --output text
+          )"
+
+          if [[ -z "${IMAGE_DIGEST}" || "${IMAGE_DIGEST}" == "None" ]]; then
+            echo "ERROR: Prod ECR did not return an image digest."
+            exit 1
+          fi
+
+          echo "IMAGE_DIGEST=${IMAGE_DIGEST}" >> "${GITHUB_ENV}"
+
+          echo "Production ECR image verified."
+          echo "Image URI:    ${IMAGE_URI}"
+          echo "Image digest: ${IMAGE_DIGEST}"
+
+      # ============================================================
+      # 8. INSTALL DEPLOYMENT DEPENDENCIES
+      # ============================================================
+
+      - name: Set up Python
+        if: ${{ github.event_name == 'push' || inputs.create_pipeline }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install SageMaker deployment dependencies
+        if: ${{ github.event_name == 'push' || inputs.create_pipeline }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          python -m pip install \
+            --upgrade \
+            pip
+
+          python -m pip install \
+            "boto3>=1.35,<2" \
+            "sagemaker>=2.232,<3"
+
+          python - <<'PY'
+          import boto3
+          import sagemaker
+
+          print("boto3:", boto3.__version__)
+          print("sagemaker:", sagemaker.__version__)
+          PY
+
+      # ============================================================
+      # 9. CREATE OR UPDATE PRODUCTION PIPELINE
+      # ============================================================
+
+      - name: Create or update Prod SageMaker Pipeline
+        if: ${{ github.event_name == 'push' || inputs.create_pipeline }}
+        shell: bash
+        env:
+          MODEL1_IMAGE_URI: ${{ steps.image.outputs.image_uri }}
+          DEFAULT_PROCESSING_INSTANCE_TYPE: ${{ inputs.processing_instance_type || 'ml.m5.4xlarge' }}
+        run: |
+          set -euo pipefail
+
+          python \
+            traffic-model/pipeline/create_or_update_pipeline.py
+
+      # ============================================================
+      # 10. VERIFY PIPELINE AND ALL NINE NODES
+      # ============================================================
+
+      - name: Verify Prod SageMaker Pipeline
+        if: ${{ github.event_name == 'push' || inputs.create_pipeline }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          PIPELINE_ARN="$(
+            aws sagemaker describe-pipeline \
+              --pipeline-name "${PIPELINE_NAME}" \
+              --region "${AWS_REGION}" \
+              --query PipelineArn \
+              --output text
+          )"
+
+          EXPECTED_PREFIX="arn:aws:sagemaker:${AWS_REGION}:${PROD_ACCOUNT_ID}:pipeline/"
+
+          if [[ "${PIPELINE_ARN}" != "${EXPECTED_PREFIX}"* ]]; then
+            echo "ERROR: Pipeline was not created in Prod."
+            echo "Pipeline ARN: ${PIPELINE_ARN}"
+            exit 1
+          fi
+
+          aws sagemaker get-pipeline-definition \
+            --pipeline-name "${PIPELINE_NAME}" \
+            --region "${AWS_REGION}" \
+            --query PipelineDefinition \
+            --output text \
+            > pipeline-definition.json
+
+          jq -r '.Steps[].Name' \
+            pipeline-definition.json |
+          sort > actual-pipeline-steps.txt
+
+          cat > expected-pipeline-steps.txt <<'EOF'
+          Model1Module01DataImport
+          Model1Module02TrafficLocations
+          Model1Module03TransactionConverter
+          Model1Module04StoreDayCalendar
+          Model1Module05FeatureCheckpoint
+          Model1Module06TrainingData
+          Model1Module07ModelTraining
+          Model1Module08FinalPrediction
+          Model1Module09Validation
+          EOF
+
+          sort -o expected-pipeline-steps.txt expected-pipeline-steps.txt
+
+          echo "Production Pipeline nodes:"
+          cat actual-pipeline-steps.txt
+
+          diff \
+            expected-pipeline-steps.txt \
+            actual-pipeline-steps.txt
+
+          echo "All nine production Pipeline nodes verified."
+
+      # ============================================================
+      # 11. OPTIONAL SAMPLE EXECUTION
+      # ============================================================
+
+      - name: Start Prod sample execution
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.create_pipeline && inputs.start_sample_run }}
+        shell: bash
+        env:
+          PROCESSING_INSTANCE_TYPE: ${{ inputs.processing_instance_type }}
+          IMAGE_URI: ${{ steps.image.outputs.image_uri }}
+        run: |
+          set -euo pipefail
+
+          RUN_ID="prod-sample-$(date -u +%Y%m%d-%H%M%S)"
+          RUN_OUTPUT_URI="${MODEL1_OUTPUT_ROOT}/${RUN_ID}"
+
+          RESPONSE="$(
+            aws sagemaker start-pipeline-execution \
+              --pipeline-name "${PIPELINE_NAME}" \
+              --pipeline-execution-display-name "${RUN_ID}" \
+              --pipeline-parameters \
+                "Name=DockerImageUri,Value=${IMAGE_URI}" \
+                "Name=ReferenceDataS3Uri,Value=${REFERENCE_DATA_S3_URI}" \
+                "Name=RunOutputRootS3Uri,Value=${MODEL1_OUTPUT_ROOT}" \
+                "Name=Stage1CarryForwardS3Uri,Value=${STAGE1_CARRY_FORWARD_S3_URI}" \
+                "Name=RunMode,Value=sample" \
+                "Name=ModelVersion,Value=Q4_2026" \
+                "Name=ProcessingInstanceType,Value=${PROCESSING_INSTANCE_TYPE}" \
+                "Name=TrainingSampleSize,Value=50000" \
+                "Name=ValidationSampleSize,Value=10000" \
+                "Name=ParallelWorkers,Value=4" \
+              --region "${AWS_REGION}" \
+              --output json
+          )"
+
+          echo "${RESPONSE}" | jq .
+
+          EXECUTION_ARN="$(
+            echo "${RESPONSE}" |
+            jq -r '.PipelineExecutionArn'
+          )"
+
+          echo "PIPELINE_EXECUTION_ARN=${EXECUTION_ARN}" >> "${GITHUB_ENV}"
+          echo "RUN_OUTPUT_URI=${RUN_OUTPUT_URI}" >> "${GITHUB_ENV}"
+
+          echo "Production sample execution started."
+          echo "Execution ARN: ${EXECUTION_ARN}"
+          echo "Run output root: ${RUN_OUTPUT_URI}"
+
+      # ============================================================
+      # 12. SUMMARY
+      # ============================================================
+
+      - name: Write Prod deployment summary
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          {
+            echo "## Prod Elasticity Model 1 Deployment"
+            echo
+            echo "- Branch: \`EA-Fleet-Analysis-Deploy-1\`"
+            echo "- AWS account: \`${PROD_ACCOUNT_ID}\`"
+            echo "- AWS region: \`${AWS_REGION}\`"
+            echo "- ECR repository: \`${ECR_REPOSITORY}\`"
+            echo "- Docker image: \`${IMAGE_URI:-not-created}\`"
+            echo "- Image digest: \`${IMAGE_DIGEST:-not-created}\`"
+            echo "- SageMaker Pipeline: \`${PIPELINE_NAME}\`"
+            echo "- R source: \`${MODEL1_CODE_S3_URI}\`"
+            echo "- Reference data: \`${REFERENCE_DATA_S3_URI}\`"
+            echo "- Stage 1 models: \`${STAGE1_CARRY_FORWARD_S3_URI}/models/\`"
+            echo "- Stage 1 data: \`${STAGE1_CARRY_FORWARD_S3_URI}/data/\`"
+
+            if [[ -n "${PIPELINE_EXECUTION_ARN:-}" ]]; then
+              echo "- Sample execution: \`${PIPELINE_EXECUTION_ARN}\`"
+            else
+              echo "- Sample execution: not requested"
+            fi
+          } >> "${GITHUB_STEP_SUMMARY}"
