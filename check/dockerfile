@@ -1,0 +1,293 @@
+FROM rocker/r-ver:4.4.2
+
+LABEL org.opencontainers.image.title="Elasticity Model 1"
+LABEL org.opencontainers.image.description="Production Missing Days Model Refresh"
+LABEL elasticity.pipeline="Traffic_Model_Backfill"
+LABEL elasticity.environment="prod"
+
+ENV DEBIAN_FRONTEND=noninteractive
+ENV TZ=UTC
+ENV LANG=C.UTF-8
+ENV LC_ALL=C.UTF-8
+
+
+ENV PIPELINE_ENVIRONMENT=prod
+ENV RUN_MODE=sample
+ENV MODEL_VERSION=Q4_2026
+ENV MODEL_DATA_START_DATE=2021-02-01
+ENV MODEL_REFRESH_CUTOFF_DATE=2026-01-01
+ENV MINIMUM_FISCAL_YEAR=2020
+ENV CALENDAR_MINIMUM_FISCAL_YEAR=2017
+ENV TRAINING_SAMPLE_SIZE=50000
+ENV VALIDATION_SAMPLE_SIZE=10000
+ENV TRAINING_SPLIT_PROPORTION=0.70
+ENV TRAINING_SEED=123
+ENV XGBOOST_TREE_COUNT=500
+ENV CROSS_VALIDATION_FOLDS=5
+ENV TUNING_GRID_SIZE=50
+ENV PARALLEL_WORKERS=2
+ENV PROMOTE_OUTPUTS=false
+ENV RUN_EXPLAINABILITY=false
+ENV MODULE_NAME=ALL
+
+# Limit compilation concurrency to reduce memory pressure.
+ENV MAKEFLAGS=-j1
+
+# =============================================================================
+# OPERATING-SYSTEM DEPENDENCIES
+# =============================================================================
+
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends \
+      build-essential \
+      gcc \
+      g++ \
+      gfortran \
+      make \
+      cmake \
+      ninja-build \
+      pkg-config \
+      git \
+      curl \
+      ca-certificates \
+      libcurl4-openssl-dev \
+      libssl-dev \
+      libxml2-dev \
+      libgit2-dev \
+      libicu-dev \
+      libuv1-dev \
+      libfontconfig1-dev \
+      libfreetype6-dev \
+      libfribidi-dev \
+      libharfbuzz-dev \
+      libjpeg-dev \
+      libpng-dev \
+      libtiff5-dev \
+      libglpk-dev \
+      libgmp3-dev \
+      liblapack-dev \
+      libblas-dev \
+      libopenblas-dev \
+      libomp-dev \
+      pandoc \
+      unzip \
+      zip && \
+    rm -rf /var/lib/apt/lists/*
+
+# =============================================================================
+# R INSTALLATION HELPER
+#
+# Retries missing packages three times. The build still fails if a required
+# package is unavailable after all attempts.
+# =============================================================================
+
+RUN cat > /tmp/install_required_packages.R <<'RSCRIPT'
+options(
+  repos = c(
+    CRAN = "https://cloud.r-project.org"
+  ),
+  timeout = 1200,
+  Ncpus = 1L
+)
+
+install_required_packages <- function(
+  packages,
+  group_name,
+  attempts = 3L
+) {
+  packages <- unique(packages)
+
+  for (attempt in seq_len(attempts)) {
+    missing <- packages[
+      !vapply(
+        packages,
+        requireNamespace,
+        logical(1),
+        quietly = TRUE
+      )
+    ]
+
+    if (length(missing) == 0L) {
+      break
+    }
+
+    message(
+      "Installing ",
+      group_name,
+      " packages. Attempt ",
+      attempt,
+      " of ",
+      attempts,
+      ": ",
+      paste(missing, collapse = ", ")
+    )
+
+    install.packages(
+      missing,
+      repos = "https://cloud.r-project.org",
+      dependencies = c(
+        "Depends",
+        "Imports",
+        "LinkingTo"
+      ),
+      Ncpus = 1L
+    )
+  }
+
+  missing <- packages[
+    !vapply(
+      packages,
+      requireNamespace,
+      logical(1),
+      quietly = TRUE
+    )
+  ]
+
+  if (length(missing) > 0L) {
+    stop(
+      paste0(
+        group_name,
+        " packages failed after ",
+        attempts,
+        " attempts: ",
+        paste(missing, collapse = ", ")
+      ),
+      call. = FALSE
+    )
+  }
+
+  for (package_name in packages) {
+    suppressPackageStartupMessages(
+      library(
+        package_name,
+        character.only = TRUE
+      )
+    )
+
+    message(
+      "PACKAGE READY: ",
+      package_name,
+      " ",
+      as.character(
+        packageVersion(package_name)
+      )
+    )
+  }
+
+  message(
+    group_name,
+    " PACKAGE GROUP COMPLETE"
+  )
+}
+RSCRIPT
+
+# =============================================================================
+# FS FIRST
+#
+# fs requires the libuv header supplied by libuv1-dev.
+# =============================================================================
+
+RUN Rscript --vanilla -e '\
+source("/tmp/install_required_packages.R"); \
+install_required_packages( \
+  packages = c("fs"), \
+  group_name = "FS" \
+)'
+
+# =============================================================================
+# CORE DATA AND OUTPUT PACKAGES
+# =============================================================================
+
+RUN Rscript --vanilla -e '\
+source("/tmp/install_required_packages.R"); \
+install_required_packages( \
+  packages = c( \
+    "dplyr", \
+    "tidyr", \
+    "tibble", \
+    "purrr", \
+    "stringr", \
+    "forcats", \
+    "readr", \
+    "lubridate", \
+    "janitor", \
+    "writexl", \
+    "glue", \
+    "tis" \
+  ), \
+  group_name = "CORE" \
+)'
+
+# =============================================================================
+# MODEL FRAMEWORK COMPONENTS
+# =============================================================================
+
+RUN Rscript --vanilla -e '\
+source("/tmp/install_required_packages.R"); \
+install_required_packages( \
+  packages = c( \
+    "recipes", \
+    "parsnip", \
+    "workflows", \
+    "rsample", \
+    "dials", \
+    "yardstick" \
+  ), \
+  group_name = "MODEL FRAMEWORK" \
+)'
+
+# =============================================================================
+# TUNING
+# =============================================================================
+
+RUN Rscript --vanilla -e '\
+source("/tmp/install_required_packages.R"); \
+install_required_packages( \
+  packages = c( \
+    "tune" \
+  ), \
+  group_name = "TUNING" \
+)'
+
+# =============================================================================
+# TIDYMODELS META-PACKAGE
+#
+# Module 00 explicitly requires tidymodels, so install and load it.
+# =============================================================================
+
+RUN Rscript --vanilla -e '\
+source("/tmp/install_required_packages.R"); \
+install_required_packages( \
+  packages = c( \
+    "tidymodels" \
+  ), \
+  group_name = "TIDYMODELS" \
+)'
+
+# =============================================================================
+# XGBOOST AND PARALLEL PROCESSING
+# =============================================================================
+
+RUN Rscript --vanilla -e '\
+source("/tmp/install_required_packages.R"); \
+install_required_packages( \
+  packages = c( \
+    "xgboost", \
+    "future", \
+    "doFuture", \
+    "parallelly", \
+    "foreach" \
+  ), \
+  group_name = "TRAINING" \
+)'
+
+# =============================================================================
+# COPY PRODUCTION SOURCE
+#
+# This is the image's build-time application location. The SageMaker pipeline
+# passes the matching CODE_DIR value at runtime. Processing input/output mount
+# paths are not configured in this image.
+# =============================================================================
+
+COPY Code/ /opt/ml/processing/code/
+COPY
