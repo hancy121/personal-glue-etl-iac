@@ -1,599 +1,749 @@
+# ==================================================
+# SCRIPT 2: IMPUTED TRAFFIC MODEL REFRESH
+# MODULE 07: MODEL TUNING AND TRAINING
+# ==================================================
 
-# =============================================================================
-# STAGE 2: NON-COUNTER / IMPUTED TRAFFIC MODEL
-# MODULE 00: PACKAGES AND CONFIGURATION
-# AWS SAGEMAKER PRODUCTION
-# =============================================================================
+module_00_file <- file.path(
+  Sys.getenv("CODE_DIR", unset = "/opt/ml/processing/code"),
+  "00_packages_and_configuration.R"
+)
+if (!file.exists(module_00_file)) {
+  stop(paste0("Module 00 was not found: ", module_00_file), call. = FALSE)
+}
+source(module_00_file, local = FALSE)
 
-message("")
-message("============================================================")
-message("STAGE 2 MODULE 00 STARTED")
-message("============================================================")
+module_06_dir <- file.path(rds_output_dir, "module06")
+module_07_dir <- file.path(rds_output_dir, "module07")
+module_03_dir <- file.path(rds_output_dir, "module03")
 
+dir.create(module_07_dir, recursive = TRUE, showWarnings = FALSE)
+validate_directory(module_06_dir, "Module 06 input directory")
+validate_directory(module_07_dir, "Module 07 output directory")
+validate_directory(module_03_dir, "Module 03 input directory")
 
-# =============================================================================
-# 1. PACKAGES
-# =============================================================================
+# Module 06 currently produces these names. They are the baked recipe outputs.
+training_file <- file.path(module_06_dir, "traffic_recipe_train.rds")
+validation_file <- file.path(module_06_dir, "traffic_recipe_valid.rds")
+prepared_recipe_file <- file.path(module_06_dir, "traffic_recipe_prep.rds")
 
-# Workhorse packages
-library(dplyr)
-library(future)
-library(doFuture)
-library(ggplot2)
-library(readr)
-library(tidyr)
-library(tibble)
-library(purrr)
-library(stringr)
-library(forcats)
-library(lubridate)
-
-# Excel files
-library(readxl)
-library(writexl)
-
-# Data cleaning
-library(janitor)
-library(broom)
-library(skimr)
-
-# Modeling
-library(tidymodels)
-library(recipes)
-library(randomForest)
-library(xgboost)
-library(earth)
-
-# Visualization
-library(lattice)
-library(plotly)
-library(cowplot)
-
-# Utilities
-library(fs)
-library(glue)
-
-# Explainability
-library(modelStudio)
-library(DALEX)
-
-# Holidays
-library(tis)
-
-
-# =============================================================================
-# 2. ENVIRONMENT HELPERS
-# =============================================================================
-
-get_required_env <- function(variable_name) {
-
-  variable_value <- trimws(
-    Sys.getenv(variable_name, unset = "")
-  )
-
-  if (!nzchar(variable_value)) {
-    stop(
-      paste0(
-        variable_name,
-        " must be supplied by the Stage 2 Pipeline."
-      ),
-      call. = FALSE
-    )
-  }
-
-  variable_value
+# Also accept the canonical aliases if Module 06 is updated to the architecture
+# document's artifact names without changing the underlying data.
+if (!file.exists(training_file)) {
+  training_file <- file.path(module_06_dir, "baked_training_data.rds")
+}
+if (!file.exists(validation_file)) {
+  validation_file <- file.path(module_06_dir, "baked_validation_data.rds")
+}
+if (!file.exists(prepared_recipe_file)) {
+  prepared_recipe_file <- file.path(module_06_dir, "imputed_traffic_recipe_prep.rds")
 }
 
-
-validate_file <- function(file_path, file_description) {
-
-  if (
-    !is.character(file_path) ||
-    length(file_path) != 1L ||
-    is.na(file_path) ||
-    !nzchar(file_path)
-  ) {
-    stop(
-      paste0(file_description, " path is invalid."),
-      call. = FALSE
-    )
-  }
-
-  if (!file.exists(file_path)) {
-    stop(
-      paste0(
-        file_description,
-        " was not found:\n",
-        file_path
-      ),
-      call. = FALSE
-    )
-  }
-
-  file_information <- file.info(file_path)
-
-  if (
-    is.na(file_information$size) ||
-    file_information$size <= 0
-  ) {
-    stop(
-      paste0(
-        file_description,
-        " is empty:\n",
-        file_path
-      ),
-      call. = FALSE
-    )
-  }
-
-  invisible(file_path)
+input_files <- c(
+  training = training_file,
+  validation = validation_file,
+  prepared_recipe = prepared_recipe_file
+)
+for (input_name in names(input_files)) {
+  validate_file(input_files[[input_name]], paste("Module 07 input", input_name))
 }
 
+message("MODULE 07 STARTED")
 
-validate_directory <- function(
-    directory_path,
-    directory_description,
-    create_if_missing = FALSE
+
+# LOAD INPUTS ---------------------------------------------------------------
+
+traffic_recipe_train <- readRDS(input_files[["training"]])
+traffic_recipe_valid <- readRDS(input_files[["validation"]])
+traffic_recipe_prep <- readRDS(input_files[["prepared_recipe"]])
+
+
+# VALIDATE MODEL DATASETS ---------------------------------------------------
+
+if (
+  nrow(traffic_recipe_train) != 50000 ||
+  nrow(traffic_recipe_valid) != 10000
 ) {
-
-  if (
-    !is.character(directory_path) ||
-    length(directory_path) != 1L ||
-    is.na(directory_path) ||
-    !nzchar(directory_path)
-  ) {
-    stop(
-      paste0(directory_description, " path is invalid."),
-      call. = FALSE
-    )
-  }
-
-  if (
-    !dir.exists(directory_path) &&
-    isTRUE(create_if_missing)
-  ) {
-    dir.create(
-      directory_path,
-      recursive = TRUE,
-      showWarnings = FALSE
-    )
-  }
-
-  if (!dir.exists(directory_path)) {
-    stop(
-      paste0(
-        directory_description,
-        " was not found:\n",
-        directory_path
-      ),
-      call. = FALSE
-    )
-  }
-
-  invisible(directory_path)
+  stop(
+    "Unexpected model dataset sizes: training=",
+    nrow(traffic_recipe_train),
+    ", validation=",
+    nrow(traffic_recipe_valid),
+    call. = FALSE
+  )
 }
 
-
-validate_required_columns <- function(
-    data,
-    required_columns,
-    object_name
+if (
+  !"traffic_out" %in% names(traffic_recipe_train) ||
+  !"traffic_out" %in% names(traffic_recipe_valid)
 ) {
-
-  missing_columns <- setdiff(
-    required_columns,
-    names(data)
+  stop(
+    "The traffic_out outcome column is missing from ",
+    "the prepared model datasets.",
+    call. = FALSE
   )
-
-  if (length(missing_columns) > 0L) {
-    stop(
-      paste0(
-        object_name,
-        " is missing required columns: ",
-        paste(missing_columns, collapse = ", ")
-      ),
-      call. = FALSE
-    )
-  }
-
-  invisible(TRUE)
 }
 
-
-write_rds_atomic <- function(
-    object,
-    output_file,
-    object_description
+if (
+  !identical(
+    names(traffic_recipe_train),
+    names(traffic_recipe_valid)
+  )
 ) {
-
-  dir.create(
-    dirname(output_file),
-    recursive = TRUE,
-    showWarnings = FALSE
+  stop(
+    "Training and validation feature columns do not match.",
+    call. = FALSE
   )
+}
 
-  temporary_file <- paste0(output_file, ".tmp")
-
-  if (file.exists(temporary_file)) {
-    unlink(temporary_file, force = TRUE)
-  }
-
-  saveRDS(
-    object,
-    temporary_file,
-    compress = TRUE
+if (
+  any(!is.finite(traffic_recipe_train$traffic_out)) ||
+  any(!is.finite(traffic_recipe_valid$traffic_out))
+) {
+  stop(
+    "Training or validation traffic_out contains ",
+    "non-finite values.",
+    call. = FALSE
   )
-
-  validate_file(
-    temporary_file,
-    paste0(object_description, " temporary file")
-  )
-
-  if (file.exists(output_file)) {
-    unlink(output_file, force = TRUE)
-  }
-
-  rename_successful <- file.rename(
-    temporary_file,
-    output_file
-  )
-
-  if (!rename_successful) {
-    stop(
-      paste0(
-        "Could not finalize ",
-        object_description,
-        ":\n",
-        output_file
-      ),
-      call. = FALSE
-    )
-  }
-
-  validate_file(
-    output_file,
-    object_description
-  )
-
-  invisible(output_file)
 }
 
 
-# =============================================================================
-# 3. PIPELINE METADATA
-# =============================================================================
+# REPRODUCIBILITY SETTINGS --------------------------------------------------
+#
+# Module 07 executes in a separate R process in SageMaker.
+# Reset the seed here so cross-validation folds, tuning-grid construction,
+# and XGBoost training are reproducible.
+#
+# nthread = 1 minimizes floating-point variation caused by parallel
+# XGBoost execution.
 
-pipeline_environment <- Sys.getenv(
-  "PIPELINE_ENVIRONMENT",
-  unset = "prod"
-)
+model_seed <- 123L
 
-pipeline_execution_id <- Sys.getenv(
-  "PIPELINE_EXECUTION_ID",
-  unset = "LOCAL_OR_UNSPECIFIED"
-)
-
-run_mode <- Sys.getenv(
-  "RUN_MODE",
-  unset = "sample"
-)
-
-model_version <- Sys.getenv(
-  "MODEL_VERSION",
-  unset = "Q4_2026"
-)
-
-message("Pipeline environment: ", pipeline_environment)
-message("Pipeline execution ID: ", pipeline_execution_id)
-message("Run mode: ", run_mode)
-message("Model version: ", model_version)
+set.seed(model_seed)
 
 
-# =============================================================================
-# 4. PIPELINE-CONTROLLED ROOT PATHS
-# =============================================================================
+# XGBOOST TUNING ------------------------------------------------------------
 
-code_dir <- get_required_env("CODE_DIR")
+training_start <- Sys.time()
 
-input_data_dir <- get_required_env("INPUT_DATA_DIR")
+xgboost_model <- parsnip::boost_tree(
+  mode = "regression",
+  trees = 1000,
+  min_n = tune::tune(),
+  tree_depth = tune::tune(),
+  learn_rate = tune::tune(),
+  loss_reduction = tune::tune()
+) %>%
+  parsnip::set_engine(
+    "xgboost",
+    objective = "reg:squarederror",
+    seed = model_seed,
+    nthread = 1
+  )
 
-stage1_input_dir <- get_required_env("STAGE1_INPUT_DIR")
 
-upstream_artifacts_dir <- get_required_env(
-  "UPSTREAM_ARTIFACTS_DIR"
-)
+# Use a fixed seed immediately before fold construction.
 
-output_dir <- get_required_env("OUTPUT_DIR")
+set.seed(model_seed)
 
-rds_output_dir <- get_required_env("RDS_OUTPUT_DIR")
-
-model_output_dir <- get_required_env("MODEL_OUTPUT_DIR")
-
-data_output_dir <- get_required_env("DATA_OUTPUT_DIR")
-
-validation_output_dir <- get_required_env(
-  "VALIDATION_OUTPUT_DIR"
-)
-
-evaluation_output_dir <- get_required_env(
-  "EVALUATION_OUTPUT_DIR"
-)
-
-reports_output_dir <- get_required_env(
-  "REPORTS_OUTPUT_DIR"
-)
-
-logs_output_dir <- get_required_env("LOGS_OUTPUT_DIR")
-
-manifests_output_dir <- get_required_env(
-  "MANIFESTS_OUTPUT_DIR"
+folds <- rsample::vfold_cv(
+  traffic_recipe_train,
+  v = 3,
+  repeats = 1
 )
 
 
-# =============================================================================
-# 5. MODEL OUTPUT SUBDIRECTORIES
-# =============================================================================
+xgboost_wf <- workflows::workflow() %>%
+  workflows::add_model(
+    xgboost_model
+  ) %>%
+  workflows::add_formula(
+    traffic_out ~ .
+  )
 
-model_rds_output_dir <- file.path(
-  model_output_dir,
-  "rds"
-)
 
-model_json_output_dir <- file.path(
-  model_output_dir,
-  "json"
-)
-
-model_ubj_output_dir <- file.path(
-  model_output_dir,
-  "ubj"
+xgboost_params <- dials::parameters(
+  dials::min_n(),
+  dials::tree_depth(),
+  dials::learn_rate(),
+  dials::loss_reduction()
 )
 
 
-# =============================================================================
-# 6. CREATE OUTPUT DIRECTORIES
-# =============================================================================
+# Use a fixed seed immediately before generating the tuning grid.
 
-required_output_directories <- c(
-  output_dir,
-  rds_output_dir,
-  model_output_dir,
+set.seed(model_seed)
+
+xgboost_grid <- dials::grid_max_entropy(
+  xgboost_params,
+  size = 30
+)
+
+
+# Use a fixed seed immediately before tuning.
+
+set.seed(model_seed)
+
+xgboost_tuned <- tune::tune_grid(
+  object = xgboost_wf,
+  resamples = folds,
+  grid = xgboost_grid,
+  metrics = yardstick::metric_set(
+    yardstick::mae,
+    yardstick::rmse,
+    yardstick::rsq
+  ),
+  control = tune::control_grid(
+    verbose = TRUE,
+    parallel_over = "resamples",
+    allow_par = FALSE,
+    save_pred = TRUE
+  )
+)
+
+
+# SELECT BEST PARAMETERS ----------------------------------------------------
+
+xgboost_best_params <- xgboost_tuned %>%
+  tune::select_best(
+    metric = "mae"
+  )
+
+
+# FINAL MODEL ---------------------------------------------------------------
+
+xgboost_model_final <- xgboost_model %>%
+  tune::finalize_model(
+    xgboost_best_params
+  )
+
+
+# Reset the seed immediately before fitting the final model.
+
+set.seed(model_seed)
+
+imputed_traffic_final_model <- xgboost_model_final %>%
+  parsnip::fit(
+    formula = traffic_out ~ .,
+    data = traffic_recipe_train
+  )
+
+training_end <- Sys.time()
+
+
+# MODEL METRICS -------------------------------------------------------------
+
+train_prediction <- imputed_traffic_final_model %>%
+  predict(
+    new_data = traffic_recipe_train
+  ) %>%
+  dplyr::bind_cols(
+    traffic_recipe_train
+  )
+
+validation_prediction <- imputed_traffic_final_model %>%
+  predict(
+    new_data = traffic_recipe_valid
+  ) %>%
+  dplyr::bind_cols(
+    traffic_recipe_valid
+  )
+
+
+xgboost_score_train <- train_prediction %>%
+  yardstick::metrics(
+    truth = traffic_out,
+    estimate = .pred
+  )
+
+xgboost_score_valid <- validation_prediction %>%
+  yardstick::metrics(
+    truth = traffic_out,
+    estimate = .pred
+  )
+
+
+# VALIDATE PREDICTIONS ------------------------------------------------------
+
+if (
+  any(!is.finite(train_prediction$.pred)) ||
+  any(!is.finite(validation_prediction$.pred))
+) {
+  stop(
+    "The trained model produced non-finite predictions.",
+    call. = FALSE
+  )
+}
+
+
+# OUTPUT PATHS --------------------------------------------------------------
+
+official_model_rds <- file.path(
   model_rds_output_dir,
-  model_json_output_dir,
+  paste0("official_imputed_traffic_model_", model_version, ".rds")
+)
+
+official_model_ubj <- file.path(
   model_ubj_output_dir,
-  data_output_dir,
-  validation_output_dir,
+  paste0("official_imputed_traffic_model_", model_version, ".ubj")
+)
+
+official_model_json <- file.path(
+  model_json_output_dir,
+  paste0("official_imputed_traffic_model_", model_version, ".json")
+)
+
+official_recipe_rds <- file.path(
+  model_rds_output_dir,
+  paste0("imputed_traffic_recipe_prep_", model_version, ".rds")
+)
+
+official_converter_rds <- file.path(
+  model_rds_output_dir,
+  paste0("transaction_converter_", model_version, ".rds")
+)
+
+validation_workbook <- file.path(
   evaluation_output_dir,
+  paste0("imputed_traffic_model_evaluation_", model_version, ".xlsx")
+)
+
+session_info_file <- file.path(
   reports_output_dir,
-  logs_output_dir,
-  manifests_output_dir
+  "imputed_model_session_info.txt"
 )
 
-for (required_directory in required_output_directories) {
-
-  validate_directory(
-    required_directory,
-    "Stage 2 output directory",
-    create_if_missing = TRUE
-  )
-
-}
-
-
-# =============================================================================
-# 7. VALIDATE EXTERNAL INPUT DIRECTORIES
-# =============================================================================
-
-required_input_directories <- c(
-  code_dir,
-  input_data_dir,
-  stage1_input_dir,
-  upstream_artifacts_dir
+package_versions_file <- file.path(
+  reports_output_dir,
+  "imputed_model_package_versions.csv"
 )
 
-input_directory_names <- c(
-  "Stage 2 code directory",
-  "Production reference data directory",
-  "Stage 1 input directory",
-  "Upstream artifacts directory"
+model_metadata_file <- file.path(
+  reports_output_dir,
+  "imputed_model_training_metadata.csv"
 )
 
-for (i in seq_along(required_input_directories)) {
+tuning_results_file <- file.path(module_07_dir, "tuning_results.rds")
+best_parameters_file <- file.path(module_07_dir, "best_parameters.rds")
+training_metrics_file <- file.path(module_07_dir, "training_metrics.rds")
+validation_metrics_file <- file.path(module_07_dir, "validation_metrics.rds")
+cv_folds_file <- file.path(module_07_dir, "xgboost_cv_folds.rds")
+tuning_grid_file <- file.path(module_07_dir, "xgboost_tuning_grid.rds")
 
-  validate_directory(
-    required_input_directories[[i]],
-    input_directory_names[[i]],
-    create_if_missing = FALSE
-  )
+# SAVE MODEL ARTIFACTS ------------------------------------------------------
 
-}
-
-
-# =============================================================================
-# 8. PRODUCTION REFERENCE-DATA FILES
-# =============================================================================
-
-full_traffic_history_file <- file.path(
-  input_data_dir,
-  "full_traffic_history_storehours.csv"
+writexl::write_xlsx(
+  validation_prediction,
+  validation_workbook
 )
 
-location_file <- file.path(
-  input_data_dir,
-  "location_tbl.csv"
+saveRDS(
+  imputed_traffic_final_model,
+  official_model_rds
 )
 
-time_dimension_file <- file.path(
-  input_data_dir,
-  "time_dimension_tbl.csv"
+xgboost::xgb.save(
+  imputed_traffic_final_model$fit,
+  official_model_ubj
 )
 
-sales_transactions_positive_file <- file.path(
-  input_data_dir,
-  "full_sales_and_transactions_merch_positive.csv"
+# JSON-format XGBoost artifact for portable inspection/deployment.
+xgboost::xgb.save(
+  imputed_traffic_final_model$fit,
+  official_model_json
 )
 
-sales_transactions_net_file <- file.path(
-  input_data_dir,
-  "full_sales_and_transactions_merch_net.csv"
+saveRDS(
+  traffic_recipe_prep,
+  official_recipe_rds
 )
 
-transactions_master_file <- file.path(
-  input_data_dir,
-  "transactions_master.csv"
+saveRDS(
+  xgboost_tuned,
+  tuning_results_file
 )
 
-
-# =============================================================================
-# 9. STAGE 1 INPUT ARTIFACTS
-# =============================================================================
-
-stage1_models_root <- file.path(
-  stage1_input_dir,
-  "models"
+saveRDS(
+  xgboost_best_params,
+  best_parameters_file
 )
 
-stage1_model_rds_dir <- file.path(
-  stage1_models_root,
-  "rds"
+saveRDS(
+  folds,
+  cv_folds_file
 )
 
-stage1_data_dir <- file.path(
-  stage1_input_dir,
-  "data"
+saveRDS(
+  xgboost_grid,
+  tuning_grid_file
 )
 
-stage1_validation_dir <- file.path(
-  stage1_input_dir,
-  "validation"
+# Standardized metrics consumed by Module 09.
+write_rds_atomic(
+  xgboost_score_train,
+  training_metrics_file,
+  "Module 07 training metrics"
+)
+write_rds_atomic(
+  xgboost_score_valid,
+  validation_metrics_file,
+  "Module 07 validation metrics"
 )
 
-
-# =============================================================================
-# 10. STAGE 1 FILES USED BY STAGE 2
-# =============================================================================
-
-stage1_missing_days_model_file <- file.path(
-  stage1_model_rds_dir,
-  paste0(
-    "official_missing_days_model_merch_",
-    model_version,
-    ".rds"
-  )
+# Publish the exact prepared recipe and Module 03 transaction converter
+# as versioned Stage 2 model artifacts.
+write_rds_atomic(
+  traffic_recipe_prep,
+  official_recipe_rds,
+  "Official Stage 2 prepared recipe"
 )
 
-stage1_missing_days_recipe_file <- file.path(
-  stage1_model_rds_dir,
-  paste0(
-    "missing_days_recipe_prep_",
-    model_version,
-    ".rds"
-  )
+module_03_converter_file <- file.path(
+  module_03_dir,
+  "transaction_converter.rds"
 )
-
-stage1_transaction_converter_file <- file.path(
-  stage1_model_rds_dir,
-  paste0(
-    "transaction_converter_",
-    model_version,
-    ".rds"
-  )
-)
-
-stage1_training_baseline_file <- file.path(
-  stage1_model_rds_dir,
-  paste0(
-    "traffic_recipe_train_",
-    model_version,
-    ".rds"
-  )
-)
-
-# Preserve the actual Stage 1 filename from the uploaded configuration.
-# The pipeline can override this variable if the promoted filename changes.
-
-stage1_traffic_filename <- Sys.getenv(
-  "STAGE1_TRAFFIC_FILENAME",
-  unset = "traff_tbl_all_w_missing_merch_2.1.26_w_FY26.csv"
-)
-
-stage1_final_traffic_file <- file.path(
-  stage1_data_dir,
-  stage1_traffic_filename
-)
-
-
-# =============================================================================
-# 11. VALIDATE REQUIRED STAGE 1 INPUT
-# =============================================================================
-
 validate_file(
-  stage1_final_traffic_file,
-  "Stage 1 final traffic dataset"
+  module_03_converter_file,
+  "Module 03 transaction converter"
+)
+transaction_converter <- readRDS(module_03_converter_file)
+write_rds_atomic(
+  transaction_converter,
+  official_converter_rds,
+  "Official Stage 2 transaction converter"
 )
 
 
-# =============================================================================
-# 12. LOGGING AND MANIFEST PATHS
-# =============================================================================
+# SAVE SESSION AND PACKAGE INFORMATION -------------------------------------
 
-stage2_configuration_rds <- file.path(
-  manifests_output_dir,
-  "stage2_configuration.rds"
+writeLines(
+  capture.output(
+    sessionInfo()
+  ),
+  session_info_file
 )
 
-stage2_configuration_json <- file.path(
-  manifests_output_dir,
-  "stage2_configuration.json"
+package_versions <- tibble::tibble(
+  package = c(
+    "R",
+    "xgboost",
+    "parsnip",
+    "recipes",
+    "tidymodels",
+    "tune",
+    "dials",
+    "rsample",
+    "workflows",
+    "yardstick"
+  ),
+  version = c(
+    R.version.string,
+    as.character(
+      packageVersion("xgboost")
+    ),
+    as.character(
+      packageVersion("parsnip")
+    ),
+    as.character(
+      packageVersion("recipes")
+    ),
+    as.character(
+      packageVersion("tidymodels")
+    ),
+    as.character(
+      packageVersion("tune")
+    ),
+    as.character(
+      packageVersion("dials")
+    ),
+    as.character(
+      packageVersion("rsample")
+    ),
+    as.character(
+      packageVersion("workflows")
+    ),
+    as.character(
+      packageVersion("yardstick")
+    )
+  )
 )
 
-stage2_success_file <- file.path(
-  manifests_output_dir,
-  "_SUCCESS"
+readr::write_csv(
+  package_versions,
+  package_versions_file
 )
 
 
-# =============================================================================
-# 13. CONFIGURATION SUMMARY
-# =============================================================================
+# SAVE TRAINING METADATA ----------------------------------------------------
 
-message("")
-message("============================================================")
-message("STAGE 2 CONFIGURATION LOADED SUCCESSFULLY")
-message("============================================================")
+model_metadata <- tibble::tibble(
+  model_seed = model_seed,
+  xgboost_nthread = 1L,
+  training_rows = nrow(
+    traffic_recipe_train
+  ),
+  validation_rows = nrow(
+    traffic_recipe_valid
+  ),
+  model_columns = ncol(
+    traffic_recipe_train
+  ),
+  tuning_grid_size = nrow(
+    xgboost_grid
+  ),
+  cross_validation_folds = 3L,
+  trees = 1000L,
+  selected_min_n =
+    xgboost_best_params$min_n,
+  selected_tree_depth =
+    xgboost_best_params$tree_depth,
+  selected_learn_rate =
+    xgboost_best_params$learn_rate,
+  selected_loss_reduction =
+    xgboost_best_params$loss_reduction,
+  training_start =
+    format(
+      training_start,
+      "%Y-%m-%d %H:%M:%S %Z"
+    ),
+  training_end =
+    format(
+      training_end,
+      "%Y-%m-%d %H:%M:%S %Z"
+    )
+)
 
-message("Environment: ", pipeline_environment)
-message("Execution ID: ", pipeline_execution_id)
-message("Run mode: ", run_mode)
-message("Model version: ", model_version)
+readr::write_csv(
+  model_metadata,
+  model_metadata_file
+)
 
-message("")
-message("INPUT DIRECTORIES")
 
-message("Code directory: ", code_dir)
-message("Reference data: ", input_data_dir)
-message("Stage 1 input: ", stage1_input_dir)
-message("Upstream artifacts: ", upstream_artifacts_dir)
+# VERIFY THE SAVED RDS MODEL INDEPENDENTLY -------------------------------
+#
+# The RDS model_fit object is the canonical Stage 4 inference artifact.
+# It must contain a fitted XGBoost booster and must predict without
+# loading or replacing its booster from the UBJ file.
 
-message("")
-message("OUTPUT DIRECTORIES")
+verification_rows <- min(
+  5L,
+  nrow(traffic_recipe_valid)
+)
 
-message("Output root: ", output_dir)
-message("RDS output: ", rds_output_dir)
-message("Model output: ", model_output_dir)
-message("Data output: ", data_output_dir)
-message("Validation output: ", validation_output_dir)
-message("Evaluation output: ", evaluation_output_dir)
-message("Reports output: ", reports_output_dir)
-message("Logs output: ", logs_output_dir)
-message("Manifests output: ", manifests_output_dir)
+verification_data <- traffic_recipe_valid[
+  seq_len(verification_rows),
+  ,
+  drop = FALSE
+]
 
-message("")
-message("STAGE 1 TRAFFIC INPUT")
+rds_verification_model <- readRDS(
+  official_model_rds
+)
 
-message(stage1_final_traffic_file)
+if (!inherits(rds_verification_model, "model_fit")) {
+  stop(
+    "Saved RDS is not a valid parsnip model_fit object.",
+    call. = FALSE
+  )
+}
 
-message("")
-message("============================================================")
-message("STAGE 2 MODULE 00 COMPLETED")
-message("============================================================")
+if (
+  !any(
+    class(rds_verification_model$fit) %in%
+      c("xgb.Booster", "_xgb.Booster")
+  )
+) {
+  stop(
+    "Saved RDS does not contain a fitted XGBoost booster.",
+    call. = FALSE
+  )
+}
+
+rds_verification_prediction <- predict(
+  rds_verification_model,
+  new_data = verification_data
+)
+
+original_verification_prediction <- predict(
+  imputed_traffic_final_model,
+  new_data = verification_data
+)
+
+if (
+  !".pred" %in% names(rds_verification_prediction) ||
+  any(!is.finite(rds_verification_prediction$.pred))
+) {
+  stop(
+    "Standalone RDS model prediction test failed.",
+    call. = FALSE
+  )
+}
+
+rds_prediction_difference <- max(
+  abs(
+    original_verification_prediction$.pred -
+      rds_verification_prediction$.pred
+  ),
+  na.rm = TRUE
+)
+
+if (
+  !is.finite(rds_prediction_difference) ||
+  rds_prediction_difference > 1e-10
+) {
+  stop(
+    "Saved RDS predictions differ from the in-memory model. ",
+    "Maximum difference: ",
+    rds_prediction_difference,
+    call. = FALSE
+  )
+}
+
+message(
+  "STANDALONE_RDS_MODEL_VERIFIED",
+  " | max prediction difference: ",
+  format(rds_prediction_difference, scientific = TRUE)
+)
+
+
+# VERIFY UBJ ARTIFACT SEPARATELY -------------------------------------------
+# UBJ is retained as a secondary portable booster artifact. Stage 4
+# should use the RDS artifact and does not need this file.
+
+ubj_verification_model <- imputed_traffic_final_model
+ubj_verification_model$fit <- xgboost::xgb.load(official_model_ubj)
+
+ubj_verification_prediction <- predict(
+  ubj_verification_model,
+  new_data = verification_data
+)
+
+ubj_prediction_difference <- max(
+  abs(
+    original_verification_prediction$.pred -
+      ubj_verification_prediction$.pred
+  ),
+  na.rm = TRUE
+)
+
+if (
+  !is.finite(ubj_prediction_difference) ||
+  ubj_prediction_difference > 1e-10
+) {
+  stop(
+    "Secondary UBJ verification failed. Maximum difference: ",
+    ubj_prediction_difference,
+    call. = FALSE
+  )
+}
+
+
+# VERIFY ALL REQUIRED FILES -------------------------------------------------
+
+required_output_files <- c(
+  official_model_rds,
+  official_model_ubj,
+  official_recipe_rds,
+  validation_workbook,
+  session_info_file,
+  package_versions_file,
+  model_metadata_file,
+  tuning_results_file,
+  best_parameters_file,
+  cv_folds_file,
+  tuning_grid_file,
+  official_model_json,
+  official_converter_rds,
+  training_metrics_file,
+  validation_metrics_file
+)
+
+missing_output_files <- required_output_files[
+  !file.exists(required_output_files)
+]
+
+if (length(missing_output_files) > 0) {
+  stop(
+    "Module 07 failed to create required outputs:\n",
+    paste(
+      missing_output_files,
+      collapse = "\n"
+    ),
+    call. = FALSE
+  )
+}
+
+
+# MODULE SUMMARY ------------------------------------------------------------
+
+training_minutes <- as.numeric(
+  difftime(
+    training_end,
+    training_start,
+    units = "mins"
+  )
+)
+
+message(
+  "Selected XGBoost parameters:"
+)
+
+print(
+  xgboost_best_params
+)
+
+message(
+  "Training metrics:"
+)
+
+print(
+  xgboost_score_train
+)
+
+message(
+  "Validation metrics:"
+)
+
+print(
+  xgboost_score_valid
+)
+
+message(
+  "MODULE 07 COMPLETE",
+  "\nModel seed: ",
+  model_seed,
+  "\nXGBoost threads: 1",
+  "\nTraining rows: ",
+  format(
+    nrow(traffic_recipe_train),
+    big.mark = ","
+  ),
+  "\nValidation rows: ",
+  format(
+    nrow(traffic_recipe_valid),
+    big.mark = ","
+  ),
+  "\nModel columns: ",
+  ncol(traffic_recipe_train),
+  "\nTraining minutes: ",
+  round(
+    training_minutes,
+    2
+  ),
+  "\nModel RDS: ",
+  official_model_rds,
+  "\nModel UBJ: ",
+  official_model_ubj,
+  "\nRecipe RDS: ",
+  official_recipe_rds,
+  "\nValidation workbook: ",
+  validation_workbook,
+  "\nTraining metadata: ",
+  model_metadata_file,
+  "\nPortable model verification rows: ",
+  verification_rows,
+  "\nMaximum RDS vs UBJ prediction difference: ",
+  format(
+    ubj_prediction_difference,
+    scientific = TRUE
+  )
+)
