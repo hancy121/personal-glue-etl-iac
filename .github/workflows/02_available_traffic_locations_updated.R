@@ -1,286 +1,582 @@
+
 # =============================================================================
-# CODE 1: MISSING DAYS MODEL REFRESH
-# MODULE 02: AVAILABLE TRAFFIC LOCATIONS
-#
-# Production logic is preserved.
-# Only SageMaker paths, validation, and intermediate persistence are added.
+# STAGE 2: NON-COUNTER / IMPUTED TRAFFIC MODEL
+# MODULE 00: PACKAGES AND CONFIGURATION
+# AWS SAGEMAKER PRODUCTION
 # =============================================================================
-
-# -----------------------------------------------------------------------------
-# LOAD MODULE 00
-# -----------------------------------------------------------------------------
-
-module_00_candidates <- c(
-  file.path(
-    Sys.getenv("CODE_DIR", unset = ""),
-    "00_packages_and_configuration.R"
-  ),
-  file.path(
-    getwd(),
-    "00_packages_and_configuration.R"
-  ),
-  file.path(
-    getwd(),
-    "Traffic_Model_Backfill",
-    "Code",
-    "00_packages_and_configuration.R"
-  )
-)
-
-module_00_candidates <- unique(
-  module_00_candidates[nzchar(module_00_candidates)]
-)
-
-module_00_matches <- module_00_candidates[
-  file.exists(module_00_candidates)
-]
-
-if (length(module_00_matches) == 0L) {
-  stop(
-    paste0(
-      "Could not locate 00_packages_and_configuration.R.\n",
-      "Checked:\n",
-      paste(module_00_candidates, collapse = "\n")
-    ),
-    call. = FALSE
-  )
-}
-
-source(
-  module_00_matches[[1L]],
-  local = FALSE
-)
 
 message("")
 message("============================================================")
-message("MODULE 02 STARTED")
+message("STAGE 2 MODULE 00 STARTED")
 message("============================================================")
 
-# -----------------------------------------------------------------------------
-# LOAD MODULE 01 OUTPUTS
-# -----------------------------------------------------------------------------
+# =============================================================================
+# 1. PACKAGES
+# =============================================================================
 
-# The current deployed pipeline mounts Module 01 artifacts at
-# /opt/ml/processing/output. Keep this path aligned with the
-# existing upstream_artifacts_input() destination in the pipeline.
-UPSTREAM_ARTIFACTS_DIR <- "/opt/ml/processing/output"
+# Workhorse packages
+library(dplyr)
+library(future)
+library(doFuture)
+library(ggplot2)
+library(readr)
+library(tidyr)
+library(tibble)
+library(purrr)
+library(stringr)
+library(forcats)
+library(lubridate)
 
-module_01_output_dir <- file.path(
-  UPSTREAM_ARTIFACTS_DIR,
-  "model",
-  "rds",
-  "module01"
-)
+# Excel files
+library(readxl)
+library(writexl)
 
-full_traffic_history_rds <- file.path(
-  module_01_output_dir,
-  "full_traffic_history.rds"
-)
+# Data cleaning
+library(janitor)
+library(broom)
+library(skimr)
 
-location_tbl_rds <- file.path(
-  module_01_output_dir,
-  "location_tbl.rds"
-)
+# Modeling
+library(tidymodels)
+library(recipes)
+library(randomForest)
+library(xgboost)
+library(earth)
 
-validate_file(
-  full_traffic_history_rds,
-  "Module 01 full_traffic_history output"
-)
+# Visualization
+library(lattice)
+library(plotly)
+library(cowplot)
 
-validate_file(
-  location_tbl_rds,
-  "Module 01 location_tbl output"
-)
+# Utilities
+library(fs)
+library(glue)
 
-full_traffic_history <- readRDS(
-  full_traffic_history_rds
-)
+# Explainability
+library(modelStudio)
+library(DALEX)
 
-location_tbl <- readRDS(
-  location_tbl_rds
-)
+# Holidays
+library(tis)
 
-# -----------------------------------------------------------------------------
-# VALIDATE REQUIRED COLUMNS
-# -----------------------------------------------------------------------------
+# =============================================================================
+# 2. ENVIRONMENT HELPERS
+# =============================================================================
 
-validate_required_columns(
-  full_traffic_history,
-  c(
-    "ssc_store_number",
-    "traffic_out",
-    "date"
-  ),
-  "full_traffic_history"
-)
+get_required_env <- function(variable_name) {
 
-validate_required_columns(
-  location_tbl,
-  c(
-    "ssc_store_number",
-    "channel",
-    "sub_channel",
-    "banner",
-    "layout",
-    "store_open_date",
-    "store_close_date"
-  ),
-  "location_tbl"
-)
+  variable_value <- trimws(
+    Sys.getenv(variable_name, unset = "")
+  )
 
-# -----------------------------------------------------------------------------
-# LOCATIONS THAT LOST COUNTERS
-#
-# This list is copied directly from the supplied production script.
-# -----------------------------------------------------------------------------
-
-stores_lost_counters <- c(
-  "D.3701",
-  "A.246",
-  "D.1047",
-  "D.3720",
-  "D.40",
-  "A.2860",
-  "A.1194",
-  "D.2794",
-  "D.1512",
-  "D.454",
-  "D.1684",
-  "A.670",
-  "A.1077",
-  "D.1668",
-  "D.2810",
-  "D.1014",
-  "D.1896",
-  "A.1059",
-  "D.928",
-  "A.1237"
-)
-
-# -----------------------------------------------------------------------------
-# LOCATIONS WITH TRAFFIC
-#
-# Preserve production calculations exactly, including min() and max()
-# without na.rm = TRUE.
-# -----------------------------------------------------------------------------
-
-traff_locs_tbl <- full_traffic_history %>%
-  dplyr::filter(
-    traffic_out > 0
-  ) %>%
-  dplyr::group_by(
-    ssc_store_number
-  ) %>%
-  dplyr::summarize(
-    min_date = min(date),
-    max_date = max(date),
-    .groups = "drop"
-  ) %>%
-  dplyr::left_join(
-    location_tbl %>%
-      dplyr::select(
-        ssc_store_number,
-        channel,
-        sub_channel,
-        banner,
-        layout,
-        store_open_date,
-        store_close_date
+  if (!nzchar(variable_value)) {
+    stop(
+      paste0(
+        variable_name,
+        " must be supplied by the Stage 2 Pipeline."
       ),
-    by = "ssc_store_number"
-  ) %>%
-  dplyr::filter(
-    !is.na(ssc_store_number)
+      call. = FALSE
+    )
+  }
+
+  variable_value
+}
+
+validate_file <- function(file_path, file_description) {
+
+  if (
+    !is.character(file_path) ||
+    length(file_path) != 1L ||
+    is.na(file_path) ||
+    !nzchar(file_path)
+  ) {
+    stop(
+      paste0(file_description, " path is invalid."),
+      call. = FALSE
+    )
+  }
+
+  if (!file.exists(file_path)) {
+    stop(
+      paste0(
+        file_description,
+        " was not found:\n",
+        file_path
+      ),
+      call. = FALSE
+    )
+  }
+
+  file_information <- file.info(file_path)
+
+  if (
+    is.na(file_information$size) ||
+    file_information$size <= 0
+  ) {
+    stop(
+      paste0(
+        file_description,
+        " is empty:\n",
+        file_path
+      ),
+      call. = FALSE
+    )
+  }
+
+  invisible(file_path)
+}
+
+validate_directory <- function(
+    directory_path,
+    directory_description,
+    create_if_missing = FALSE
+) {
+
+  if (
+    !is.character(directory_path) ||
+    length(directory_path) != 1L ||
+    is.na(directory_path) ||
+    !nzchar(directory_path)
+  ) {
+    stop(
+      paste0(directory_description, " path is invalid."),
+      call. = FALSE
+    )
+  }
+
+  if (
+    !dir.exists(directory_path) &&
+    isTRUE(create_if_missing)
+  ) {
+    dir.create(
+      directory_path,
+      recursive = TRUE,
+      showWarnings = FALSE
+    )
+  }
+
+  if (!dir.exists(directory_path)) {
+    stop(
+      paste0(
+        directory_description,
+        " was not found:\n",
+        directory_path
+      ),
+      call. = FALSE
+    )
+  }
+
+  invisible(directory_path)
+}
+
+validate_required_columns <- function(
+    data,
+    required_columns,
+    object_name
+) {
+
+  missing_columns <- setdiff(
+    required_columns,
+    names(data)
   )
 
-traff_locs_tbl <- traff_locs_tbl %>%
-  dplyr::filter(
-    ssc_store_number %!in% stores_lost_counters
+  if (length(missing_columns) > 0L) {
+    stop(
+      paste0(
+        object_name,
+        " is missing required columns: ",
+        paste(missing_columns, collapse = ", ")
+      ),
+      call. = FALSE
+    )
+  }
+
+  invisible(TRUE)
+}
+
+write_rds_atomic <- function(
+    object,
+    output_file,
+    object_description
+) {
+
+  dir.create(
+    dirname(output_file),
+    recursive = TRUE,
+    showWarnings = FALSE
   )
 
-# -----------------------------------------------------------------------------
-# SAVE MODULE 02 OUTPUT
-# -----------------------------------------------------------------------------
+  temporary_file <- paste0(output_file, ".tmp")
 
-module_02_output_dir <- file.path(
+  if (file.exists(temporary_file)) {
+    unlink(temporary_file, force = TRUE)
+  }
+
+  saveRDS(
+    object,
+    temporary_file,
+    compress = TRUE
+  )
+
+  validate_file(
+    temporary_file,
+    paste0(object_description, " temporary file")
+  )
+
+  if (file.exists(output_file)) {
+    unlink(output_file, force = TRUE)
+  }
+
+  rename_successful <- file.rename(
+    temporary_file,
+    output_file
+  )
+
+  if (!rename_successful) {
+    stop(
+      paste0(
+        "Could not finalize ",
+        object_description,
+        ":\n",
+        output_file
+      ),
+      call. = FALSE
+    )
+  }
+
+  validate_file(
+    output_file,
+    object_description
+  )
+
+  invisible(output_file)
+}
+
+# =============================================================================
+# 3. PIPELINE METADATA
+# =============================================================================
+
+pipeline_environment <- Sys.getenv(
+  "PIPELINE_ENVIRONMENT",
+  unset = "prod"
+)
+
+pipeline_execution_id <- Sys.getenv(
+  "PIPELINE_EXECUTION_ID",
+  unset = "LOCAL_OR_UNSPECIFIED"
+)
+
+run_mode <- Sys.getenv(
+  "RUN_MODE",
+  unset = "sample"
+)
+
+model_version <- Sys.getenv(
+  "MODEL_VERSION",
+  unset = "Q4_2026"
+)
+
+message("Pipeline environment: ", pipeline_environment)
+message("Pipeline execution ID: ", pipeline_execution_id)
+message("Run mode: ", run_mode)
+message("Model version: ", model_version)
+
+# =============================================================================
+# 4. PIPELINE-CONTROLLED ROOT PATHS
+# =============================================================================
+
+code_dir <- get_required_env("CODE_DIR")
+
+input_data_dir <- get_required_env("INPUT_DATA_DIR")
+
+stage1_input_dir <- get_required_env("STAGE1_INPUT_DIR")
+
+upstream_artifacts_dir <- get_required_env(
+  "UPSTREAM_ARTIFACTS_DIR"
+)
+
+output_dir <- get_required_env("OUTPUT_DIR")
+
+rds_output_dir <- get_required_env("RDS_OUTPUT_DIR")
+
+model_output_dir <- get_required_env("MODEL_OUTPUT_DIR")
+
+data_output_dir <- get_required_env("DATA_OUTPUT_DIR")
+
+validation_output_dir <- get_required_env(
+  "VALIDATION_OUTPUT_DIR"
+)
+
+evaluation_output_dir <- get_required_env(
+  "EVALUATION_OUTPUT_DIR"
+)
+
+reports_output_dir <- get_required_env(
+  "REPORTS_OUTPUT_DIR"
+)
+
+logs_output_dir <- get_required_env("LOGS_OUTPUT_DIR")
+
+manifests_output_dir <- get_required_env(
+  "MANIFESTS_OUTPUT_DIR"
+)
+
+# =============================================================================
+# 5. MODEL OUTPUT SUBDIRECTORIES
+# =============================================================================
+
+model_rds_output_dir <- file.path(
+  model_output_dir,
+  "rds"
+)
+
+model_json_output_dir <- file.path(
+  model_output_dir,
+  "json"
+)
+
+model_ubj_output_dir <- file.path(
+  model_output_dir,
+  "ubj"
+)
+
+# =============================================================================
+# 6. CREATE OUTPUT DIRECTORIES
+# =============================================================================
+
+required_output_directories <- c(
+  output_dir,
   rds_output_dir,
-  "module02"
+  model_output_dir,
+  model_rds_output_dir,
+  model_json_output_dir,
+  model_ubj_output_dir,
+  data_output_dir,
+  validation_output_dir,
+  evaluation_output_dir,
+  reports_output_dir,
+  logs_output_dir,
+  manifests_output_dir
 )
 
-dir.create(
-  module_02_output_dir,
-  recursive = TRUE,
-  showWarnings = FALSE
-)
+for (required_directory in required_output_directories) {
 
-traff_locs_tbl_file <- file.path(
-  module_02_output_dir,
-  "traff_locs_tbl.rds"
-)
-
-temporary_output_file <- paste0(
-  traff_locs_tbl_file,
-  ".tmp"
-)
-
-if (file.exists(temporary_output_file)) {
-  unlink(temporary_output_file)
-}
-
-saveRDS(
-  traff_locs_tbl,
-  temporary_output_file,
-  compress = TRUE
-)
-
-validate_file(
-  temporary_output_file,
-  "Module 02 temporary output"
-)
-
-if (file.exists(traff_locs_tbl_file)) {
-  unlink(traff_locs_tbl_file)
-}
-
-if (!file.rename(
-  temporary_output_file,
-  traff_locs_tbl_file
-)) {
-  stop(
-    paste0(
-      "Could not finalize Module 02 output:\n",
-      traff_locs_tbl_file
-    ),
-    call. = FALSE
+  validate_directory(
+    required_directory,
+    "Stage 2 output directory",
+    create_if_missing = TRUE
   )
+
 }
 
-validate_file(
-  traff_locs_tbl_file,
-  "Module 02 traff_locs_tbl output"
+# =============================================================================
+# 7. VALIDATE EXTERNAL INPUT DIRECTORIES
+# =============================================================================
+
+required_input_directories <- c(
+  code_dir,
+  input_data_dir,
+  stage1_input_dir,
+  upstream_artifacts_dir
 )
 
-# -----------------------------------------------------------------------------
-# MODULE SUMMARY
-# -----------------------------------------------------------------------------
+input_directory_names <- c(
+  "Stage 2 code directory",
+  "Production reference data directory",
+  "Stage 1 input directory",
+  "Upstream artifacts directory"
+)
+
+for (i in seq_along(required_input_directories)) {
+
+  validate_directory(
+    required_input_directories[[i]],
+    input_directory_names[[i]],
+    create_if_missing = FALSE
+  )
+
+}
+
+# =============================================================================
+# 8. PRODUCTION REFERENCE-DATA FILES
+# =============================================================================
+
+full_traffic_history_file <- file.path(
+  input_data_dir,
+  "full_traffic_history_storehours.csv"
+)
+
+location_file <- file.path(
+  input_data_dir,
+  "location_tbl.csv"
+)
+
+time_dimension_file <- file.path(
+  input_data_dir,
+  "time_dimension_tbl.csv"
+)
+
+sales_transactions_positive_file <- file.path(
+  input_data_dir,
+  "full_sales_and_transactions_merch_positive.csv"
+)
+
+sales_transactions_net_file <- file.path(
+  input_data_dir,
+  "full_sales_and_transactions_merch_net.csv"
+)
+
+transactions_master_file <- file.path(
+  input_data_dir,
+  "transactions_master.csv"
+)
+
+# =============================================================================
+# 9. STAGE 1 INPUT ARTIFACTS
+# =============================================================================
+
+stage1_models_root <- file.path(
+  stage1_input_dir,
+  "models"
+)
+
+stage1_model_rds_dir <- file.path(
+  stage1_models_root,
+  "rds"
+)
+
+stage1_data_dir <- file.path(
+  stage1_input_dir,
+  "data"
+)
+
+stage1_validation_dir <- file.path(
+  stage1_input_dir,
+  "validation"
+)
+
+# =============================================================================
+# 10. STAGE 1 FILES USED BY STAGE 2
+# =============================================================================
+
+stage1_missing_days_model_file <- file.path(
+  stage1_model_rds_dir,
+  paste0(
+    "official_missing_days_model_merch_",
+    model_version,
+    ".rds"
+  )
+)
+
+stage1_missing_days_recipe_file <- file.path(
+  stage1_model_rds_dir,
+  paste0(
+    "missing_days_recipe_prep_",
+    model_version,
+    ".rds"
+  )
+)
+
+stage1_transaction_converter_file <- file.path(
+  stage1_model_rds_dir,
+  paste0(
+    "transaction_converter_",
+    model_version,
+    ".rds"
+  )
+)
+
+stage1_training_baseline_file <- file.path(
+  stage1_model_rds_dir,
+  paste0(
+    "traffic_recipe_train_",
+    model_version,
+    ".rds"
+  )
+)
+
+# Preserve the actual Stage 1 filename from the uploaded configuration.
+# The pipeline can override this variable if the promoted filename changes.
+
+stage1_traffic_filename <- Sys.getenv(
+  "STAGE1_TRAFFIC_FILENAME",
+  unset = "traff_tbl_all_w_missing_merch_2.1.26_w_FY26.csv"
+)
+
+stage1_final_traffic_file <- file.path(
+  stage1_data_dir,
+  stage1_traffic_filename
+)
+
+# =============================================================================
+# 11. VALIDATE REQUIRED STAGE 1 INPUT
+# =============================================================================
+
+validate_file(
+  stage1_final_traffic_file,
+  "Stage 1 final traffic dataset"
+)
+
+# =============================================================================
+# 12. LOGGING AND MANIFEST PATHS
+# =============================================================================
+
+stage2_configuration_rds <- file.path(
+  manifests_output_dir,
+  "stage2_configuration.rds"
+)
+
+stage2_configuration_json <- file.path(
+  manifests_output_dir,
+  "stage2_configuration.json"
+)
+
+stage2_success_file <- file.path(
+  manifests_output_dir,
+  "_SUCCESS"
+)
+
+# =============================================================================
+# 13. CONFIGURATION SUMMARY
+# =============================================================================
 
 message("")
 message("============================================================")
-message("MODULE 02 COMPLETE")
+message("STAGE 2 CONFIGURATION LOADED SUCCESSFULLY")
 message("============================================================")
-message(
-  "Available traffic locations: ",
-  format(
-    nrow(traff_locs_tbl),
-    big.mark = ","
-  )
-)
-message(
-  "Stores excluded for lost counters: ",
-  length(stores_lost_counters)
-)
-message(
-  "Output: ",
-  traff_locs_tbl_file
-)
-message("MODULE 02 FINISHED")
+
+message("Environment: ", pipeline_environment)
+message("Execution ID: ", pipeline_execution_id)
+message("Run mode: ", run_mode)
+message("Model version: ", model_version)
+
+message("")
+message("INPUT DIRECTORIES")
+
+message("Code directory: ", code_dir)
+message("Reference data: ", input_data_dir)
+message("Stage 1 input: ", stage1_input_dir)
+message("Upstream artifacts: ", upstream_artifacts_dir)
+
+message("")
+message("OUTPUT DIRECTORIES")
+
+message("Output root: ", output_dir)
+message("RDS output: ", rds_output_dir)
+message("Model output: ", model_output_dir)
+message("Data output: ", data_output_dir)
+message("Validation output: ", validation_output_dir)
+message("Evaluation output: ", evaluation_output_dir)
+message("Reports output: ", reports_output_dir)
+message("Logs output: ", logs_output_dir)
+message("Manifests output: ", manifests_output_dir)
+
+message("")
+message("STAGE 1 TRAFFIC INPUT")
+
+message(stage1_final_traffic_file)
+
+message("")
+message("============================================================")
+message("STAGE 2 MODULE 00 COMPLETED")
+message("============================================================")
