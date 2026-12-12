@@ -321,7 +321,7 @@ if (nrow(traff_tbl_missing) > 0L) {
     " features."
   )
 
-  missing_predictions <- xgboost::predict(
+  missing_predictions <- stats::predict(
     model_fit_xgboost$fit,
     newdata = prediction_matrix
   )
